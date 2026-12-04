@@ -285,10 +285,10 @@ Default output is plain text: `money 0.1.0 (commit abc1234)`.
   "environment": "sandbox",
   "keys_written": 2,
   "credential_action": "written",
-  "dashboard_auth_path": "/Users/you/.money/plaid-dashboard-auth.json",
+  "dashboard_auth_path": "~/.money/plaid-dashboard-auth.json",
   "next_command": "money link <institution-query>",
-  "config_path": "/Users/you/.money/config.yaml",
-  "env_path": "/Users/you/.money/.env"
+  "config_path": "~/.money/config.yaml",
+  "env_path": "~/.money/.env"
 }
 ```
 
@@ -298,9 +298,9 @@ Default output is plain text: `money 0.1.0 (commit abc1234)`.
 {
   "provider": "plaid",
   "dashboard_auth_removed": true,
-  "dashboard_auth_path": "/Users/you/.money/plaid-dashboard-auth.json",
+  "dashboard_auth_path": "~/.money/plaid-dashboard-auth.json",
   "api_keys_preserved": true,
-  "env_path": "/Users/you/.money/.env"
+  "env_path": "~/.money/.env"
 }
 ```
 

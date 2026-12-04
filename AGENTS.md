@@ -1,11 +1,10 @@
 # money
 
-Local-first, self-hostable Go personal-finance CLI with encrypted SQLite and provider adapters.
+Local-first, self-hostable Go personal-finance CLI with an encrypted SQLite store, BYOK provider adapters, and Monarch-compatible CLI contracts.
 
-- Toolchain and checks: Go/Cobra with `mise`; run `mise run check` before every push.
-- The canonical agent entry point is this `AGENTS.md`; do not add IDE-specific instruction copies.
-- Read task-specific guides:
-  - [Engineering and contract docs](docs/agents/engineering.md).
-  - [Testing](docs/agents/testing.md).
-  - [ADRs and issue workflow](docs/agents/workflow.md).
-- [Donor policy](docs/agents/donors.md) when touching `donors/`.
+- Run `mise run gate` before every push (`hk.pkl` enforces this on `pre-push`).
+- Keep this single root `AGENTS.md`; never add `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.windsurfrules`, or `.clinerules`.
+- Standards baseline: `thedavidweng/home` (`docs/standards.md`).
+- Domain terms & local config (`~/.money/config.yaml`, `~/.money/.env`, explicit `env:` secret references): see [GLOSSARY.md](GLOSSARY.md).
+- Local guides: [engineering](docs/agents/engineering.md) · [testing](docs/agents/testing.md) · [workflow](docs/agents/workflow.md) · [donors](docs/agents/donors.md).
+- Skills (reference only; install project-level via `npx skills add <pkg> -a codex`): `mattpocock/skills` (engineering/review), `emilkowalski/skills` (design/UI/motion), `thedavidweng/skills` (maintenance).
