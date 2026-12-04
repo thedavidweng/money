@@ -31,7 +31,7 @@ jobs:
           MONEY_E2E_COVER_DIR: ${{ runner.temp }}/money-e2e-coverage
         run: |
           mkdir -p "$MONEY_E2E_COVER_DIR"
-          mise run check
+          mise run gate
           go tool covdata textfmt -i="$MONEY_E2E_COVER_DIR" -o="${RUNNER_TEMP}/coverage-e2e.out"
           test -s "${RUNNER_TEMP}/coverage-e2e.out"
       - run: git diff --exit-code

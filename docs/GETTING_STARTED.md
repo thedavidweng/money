@@ -70,9 +70,9 @@ Example interactive flow:
 
 ```text
 $ money setup
-Config:   /Users/you/.money/config.yaml
-Secrets:  /Users/you/.money/.env
-Database: /Users/you/.money/data/money.db
+Config:   ~/.money/config.yaml
+Secrets:  ~/.money/.env
+Database: ~/.money/data/money.db
 Encryption key: created
 Database: ready
 
@@ -84,7 +84,7 @@ How do you want to configure Plaid?
   Skip Plaid for now
 
 plaid configured (2 credentials written).
-  ✓ [Config] Config loaded from /Users/you/.money/config.yaml
+  ✓ [Config] Config loaded from ~/.money/config.yaml
   ✓ [Providers] plaid credentials present.
 ```
 
