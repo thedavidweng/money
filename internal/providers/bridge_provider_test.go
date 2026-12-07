@@ -218,3 +218,43 @@ func (c *fakeBridgeAPI) ListBridgeTransactions(ctx context.Context, accessToken,
 	c.transactionsSince = since
 	return c.transactions, nil
 }
+
+func TestBridgeProviderSyncFlushesTransactionsInBatchesWhenSinkSupportsIt(t *testing.T) {
+	client := &fakeBridgeAPI{
+		transactions: []BridgeSyncTransaction{
+			{ID: "tx_1", AccountID: "acc_1", Date: "2026-05-10", UpdatedAt: "2026-05-10T11:00:00Z", Amount: -1, Description: "One", Currency: "EUR"},
+			{ID: "tx_2", AccountID: "acc_1", Date: "2026-05-10", UpdatedAt: "2026-05-10T12:00:00Z", Amount: -2, Description: "Two", Currency: "EUR"},
+			{ID: "tx_deleted", AccountID: "acc_1", UpdatedAt: "2026-05-10T13:00:00Z", Deleted: true},
+			{ID: "tx_3", AccountID: "acc_1", Date: "2026-05-10", UpdatedAt: "2026-05-10T14:00:00Z", Amount: -3, Description: "Three", Currency: "EUR"},
+		},
+	}
+	provider := bridgeProvider{
+		cfg:          config.ProviderConfig{Fields: map[string]string{"client_id": "client-id", "client_secret": "secret"}},
+		client:       client,
+		pollInterval: time.Millisecond,
+	}
+	sink := &batchRecordingSyncSink{}
+
+	result, err := provider.Sync(context.Background(), &ProviderItem{
+		ID:                     "bridge:item_1",
+		ProviderExternalItemID: "item_1",
+		EncryptedAccessToken:   []byte("bridge-user"),
+		ExternalUserID:         "bridge-user",
+		TransactionCursor:      "2026-05-09T00:00:00Z",
+	}, sink)
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if len(sink.batches) != 2 {
+		t.Fatalf("batches = %#v", sink.batches)
+	}
+	if len(sink.batches[0]) != 2 || sink.batches[0][0].ProviderTransactionID != "tx_1" || sink.batches[0][1].ProviderTransactionID != "tx_2" {
+		t.Fatalf("first batch = %#v", sink.batches[0])
+	}
+	if len(sink.batches[1]) != 1 || sink.batches[1][0].ProviderTransactionID != "tx_3" {
+		t.Fatalf("second batch = %#v", sink.batches[1])
+	}
+	if result.TransactionsModified != 3 || result.TransactionsRemoved != 1 {
+		t.Fatalf("result = %#v", result)
+	}
+}

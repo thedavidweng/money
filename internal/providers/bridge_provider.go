@@ -217,27 +217,32 @@ func (p bridgeProvider) Sync(ctx context.Context, item *ProviderItem, sink SyncS
 		return SyncResult{}, err
 	}
 	nextCursor := item.TransactionCursor
+	pending := make([]Transaction, 0, len(transactions))
 	for i := range transactions {
 		transaction := &transactions[i]
 		if transaction.UpdatedAt > nextCursor {
 			nextCursor = transaction.UpdatedAt
 		}
 		if transaction.Deleted {
+			if err := upsertTransactions(ctx, sink, pending); err != nil {
+				return SyncResult{}, err
+			}
+			pending = nil
 			if err := sink.MarkTransactionRemoved(ctx, item.ID, transaction.ID); err != nil {
 				return SyncResult{}, err
 			}
 			result.TransactionsRemoved++
 			continue
 		}
-		txn := mapBridgeSyncTransaction(item.ID, transaction)
-		if err := sink.UpsertTransaction(ctx, &txn); err != nil {
-			return SyncResult{}, err
-		}
+		pending = append(pending, mapBridgeSyncTransaction(item.ID, transaction))
 		if item.TransactionCursor == "" {
 			result.TransactionsAdded++
 		} else {
 			result.TransactionsModified++
 		}
+	}
+	if err := upsertTransactions(ctx, sink, pending); err != nil {
+		return SyncResult{}, err
 	}
 	result.NextTransactionCursor = nextCursor
 	return result, nil

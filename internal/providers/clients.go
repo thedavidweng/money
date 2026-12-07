@@ -31,6 +31,7 @@ func NewPlaidClient(cfg PlaidClientConfig) (PlaidClient, error) {
 	}
 
 	configuration := plaid.NewConfiguration()
+	configuration.HTTPClient = &http.Client{Timeout: 30 * time.Second}
 	configuration.AddDefaultHeader("PLAID-CLIENT-ID", cfg.ClientID)
 	configuration.AddDefaultHeader("PLAID-SECRET", cfg.Secret)
 
@@ -49,18 +50,22 @@ func NewPlaidClient(cfg PlaidClientConfig) (PlaidClient, error) {
 	}, nil
 }
 
+func wrapPlaidError(httpResponse *http.Response, err error) error {
+	if httpResponse != nil {
+		return ProviderAPIError{
+			Provider:   "plaid",
+			StatusCode: httpResponse.StatusCode,
+			Code:       httpResponse.Status,
+			Message:    err.Error(),
+		}
+	}
+	return err
+}
+
 func (c PlaidClient) CreateLinkToken(ctx context.Context, request *plaid.LinkTokenCreateRequest) (string, error) {
 	response, httpResponse, err := c.APIClient.PlaidApi.LinkTokenCreate(ctx).LinkTokenCreateRequest(*request).Execute()
 	if err != nil {
-		if httpResponse != nil {
-			return "", ProviderAPIError{
-				Provider:   "plaid",
-				StatusCode: httpResponse.StatusCode,
-				Code:       httpResponse.Status,
-				Message:    err.Error(),
-			}
-		}
-		return "", err
+		return "", wrapPlaidError(httpResponse, err)
 	}
 	return response.GetLinkToken(), nil
 }
@@ -69,15 +74,7 @@ func (c PlaidClient) CreateSandboxPublicToken(ctx context.Context, institutionID
 	request := plaid.NewSandboxPublicTokenCreateRequest(institutionID, products)
 	response, httpResponse, err := c.APIClient.PlaidApi.SandboxPublicTokenCreate(ctx).SandboxPublicTokenCreateRequest(*request).Execute()
 	if err != nil {
-		if httpResponse != nil {
-			return "", ProviderAPIError{
-				Provider:   "plaid",
-				StatusCode: httpResponse.StatusCode,
-				Code:       httpResponse.Status,
-				Message:    err.Error(),
-			}
-		}
-		return "", err
+		return "", wrapPlaidError(httpResponse, err)
 	}
 	return response.GetPublicToken(), nil
 }
@@ -86,15 +83,7 @@ func (c PlaidClient) ExchangePublicToken(ctx context.Context, publicToken string
 	request := plaid.NewItemPublicTokenExchangeRequest(publicToken)
 	response, httpResponse, err := c.APIClient.PlaidApi.ItemPublicTokenExchange(ctx).ItemPublicTokenExchangeRequest(*request).Execute()
 	if err != nil {
-		if httpResponse != nil {
-			return PlaidPublicTokenExchangeResult{}, ProviderAPIError{
-				Provider:   "plaid",
-				StatusCode: httpResponse.StatusCode,
-				Code:       httpResponse.Status,
-				Message:    err.Error(),
-			}
-		}
-		return PlaidPublicTokenExchangeResult{}, err
+		return PlaidPublicTokenExchangeResult{}, wrapPlaidError(httpResponse, err)
 	}
 	return PlaidPublicTokenExchangeResult{
 		AccessToken: response.GetAccessToken(),
@@ -105,15 +94,7 @@ func (c PlaidClient) ExchangePublicToken(ctx context.Context, publicToken string
 func (c PlaidClient) SearchInstitutions(ctx context.Context, request *plaid.InstitutionsSearchRequest) ([]plaid.Institution, error) {
 	response, httpResponse, err := c.APIClient.PlaidApi.InstitutionsSearch(ctx).InstitutionsSearchRequest(*request).Execute()
 	if err != nil {
-		if httpResponse != nil {
-			return nil, ProviderAPIError{
-				Provider:   "plaid",
-				StatusCode: httpResponse.StatusCode,
-				Code:       httpResponse.Status,
-				Message:    err.Error(),
-			}
-		}
-		return nil, err
+		return nil, wrapPlaidError(httpResponse, err)
 	}
 	return response.GetInstitutions(), nil
 }
@@ -122,15 +103,7 @@ func (c PlaidClient) GetAccounts(ctx context.Context, accessToken string) ([]pla
 	request := plaid.NewAccountsGetRequest(accessToken)
 	response, httpResponse, err := c.APIClient.PlaidApi.AccountsGet(ctx).AccountsGetRequest(*request).Execute()
 	if err != nil {
-		if httpResponse != nil {
-			return nil, ProviderAPIError{
-				Provider:   "plaid",
-				StatusCode: httpResponse.StatusCode,
-				Code:       httpResponse.Status,
-				Message:    err.Error(),
-			}
-		}
-		return nil, err
+		return nil, wrapPlaidError(httpResponse, err)
 	}
 	return response.GetAccounts(), nil
 }
@@ -142,15 +115,7 @@ func (c PlaidClient) SyncTransactions(ctx context.Context, accessToken, cursor s
 	}
 	response, httpResponse, err := c.APIClient.PlaidApi.TransactionsSync(ctx).TransactionsSyncRequest(*request).Execute()
 	if err != nil {
-		if httpResponse != nil {
-			return plaid.TransactionsSyncResponse{}, ProviderAPIError{
-				Provider:   "plaid",
-				StatusCode: httpResponse.StatusCode,
-				Code:       httpResponse.Status,
-				Message:    err.Error(),
-			}
-		}
-		return plaid.TransactionsSyncResponse{}, err
+		return plaid.TransactionsSyncResponse{}, wrapPlaidError(httpResponse, err)
 	}
 	return response, nil
 }
@@ -166,15 +131,7 @@ func (c PlaidClient) GetTransactions(ctx context.Context, accessToken, startDate
 		}
 		response, httpResponse, err := c.APIClient.PlaidApi.TransactionsGet(ctx).TransactionsGetRequest(*request).Execute()
 		if err != nil {
-			if httpResponse != nil {
-				return nil, ProviderAPIError{
-					Provider:   "plaid",
-					StatusCode: httpResponse.StatusCode,
-					Code:       httpResponse.Status,
-					Message:    err.Error(),
-				}
-			}
-			return nil, err
+			return nil, wrapPlaidError(httpResponse, err)
 		}
 		page := response.GetTransactions()
 		if len(page) == 0 {
@@ -193,15 +150,7 @@ func (c PlaidClient) GetHoldings(ctx context.Context, accessToken string) (plaid
 	request := plaid.NewInvestmentsHoldingsGetRequest(accessToken)
 	response, httpResponse, err := c.APIClient.PlaidApi.InvestmentsHoldingsGet(ctx).InvestmentsHoldingsGetRequest(*request).Execute()
 	if err != nil {
-		if httpResponse != nil {
-			return plaid.InvestmentsHoldingsGetResponse{}, ProviderAPIError{
-				Provider:   "plaid",
-				StatusCode: httpResponse.StatusCode,
-				Code:       httpResponse.Status,
-				Message:    err.Error(),
-			}
-		}
-		return plaid.InvestmentsHoldingsGetResponse{}, err
+		return plaid.InvestmentsHoldingsGetResponse{}, wrapPlaidError(httpResponse, err)
 	}
 	return response, nil
 }
@@ -210,15 +159,7 @@ func (c PlaidClient) GetLiabilities(ctx context.Context, accessToken string) (pl
 	request := plaid.NewLiabilitiesGetRequest(accessToken)
 	response, httpResponse, err := c.APIClient.PlaidApi.LiabilitiesGet(ctx).LiabilitiesGetRequest(*request).Execute()
 	if err != nil {
-		if httpResponse != nil {
-			return plaid.LiabilitiesGetResponse{}, ProviderAPIError{
-				Provider:   "plaid",
-				StatusCode: httpResponse.StatusCode,
-				Code:       httpResponse.Status,
-				Message:    err.Error(),
-			}
-		}
-		return plaid.LiabilitiesGetResponse{}, err
+		return plaid.LiabilitiesGetResponse{}, wrapPlaidError(httpResponse, err)
 	}
 	return response, nil
 }
@@ -234,6 +175,7 @@ type BridgeClient struct {
 	ClientSecret string
 	BaseURL      string
 	HTTPClient   *http.Client
+	baseURL      *url.URL
 }
 
 func NewBridgeClient(cfg BridgeClientConfig) (BridgeClient, error) {
@@ -244,18 +186,27 @@ func NewBridgeClient(cfg BridgeClientConfig) (BridgeClient, error) {
 	if baseURL == "" {
 		baseURL = "https://api.bridgeapi.io/v3"
 	}
+	parsed, err := url.Parse(baseURL + "/")
+	if err != nil {
+		return BridgeClient{}, fmt.Errorf("invalid bridge base URL: %w", err)
+	}
 	return BridgeClient{
 		ClientID:     cfg.ClientID,
 		ClientSecret: cfg.ClientSecret,
 		BaseURL:      baseURL,
 		HTTPClient:   &http.Client{Timeout: 30 * time.Second},
+		baseURL:      parsed,
 	}, nil
 }
 
 func (c BridgeClient) NewRequest(ctx context.Context, method, path, accessToken string, body []byte) (*http.Request, error) {
-	baseURL, err := url.Parse(strings.TrimRight(c.BaseURL, "/") + "/")
-	if err != nil {
-		return nil, err
+	baseURL := c.baseURL
+	if baseURL == nil {
+		var err error
+		baseURL, err = url.Parse(strings.TrimRight(c.BaseURL, "/") + "/")
+		if err != nil {
+			return nil, err
+		}
 	}
 	relative, err := url.Parse(strings.TrimLeft(path, "/"))
 	if err != nil {
@@ -283,26 +234,10 @@ func (c BridgeClient) NewRequest(ctx context.Context, method, path, accessToken 
 }
 
 func (c BridgeClient) CreateBridgeUser(ctx context.Context, externalUserID string) error {
-	body, err := json.Marshal(map[string]string{"external_user_id": externalUserID})
-	if err != nil {
-		return err
-	}
-	req, err := c.NewRequest(ctx, http.MethodPost, "/aggregation/users", "", body)
-	if err != nil {
-		return err
-	}
-	return c.doBridge(req, nil)
+	return c.doBridgeJSON(ctx, http.MethodPost, "/aggregation/users", "", map[string]string{"external_user_id": externalUserID}, nil)
 }
 
 func (c BridgeClient) CreateBridgeAuthToken(ctx context.Context, externalUserID string) (BridgeAuthToken, error) {
-	body, err := json.Marshal(map[string]string{"external_user_id": externalUserID})
-	if err != nil {
-		return BridgeAuthToken{}, err
-	}
-	req, err := c.NewRequest(ctx, http.MethodPost, "/aggregation/authorization/token", "", body)
-	if err != nil {
-		return BridgeAuthToken{}, err
-	}
 	var response struct {
 		AccessToken string `json:"access_token"`
 		User        struct {
@@ -310,7 +245,7 @@ func (c BridgeClient) CreateBridgeAuthToken(ctx context.Context, externalUserID 
 			ExternalUserID string `json:"external_user_id"`
 		} `json:"user"`
 	}
-	if err := c.doBridge(req, &response); err != nil {
+	if err := c.doBridgeJSON(ctx, http.MethodPost, "/aggregation/authorization/token", "", map[string]string{"external_user_id": externalUserID}, &response); err != nil {
 		return BridgeAuthToken{}, err
 	}
 	return BridgeAuthToken{
@@ -321,16 +256,8 @@ func (c BridgeClient) CreateBridgeAuthToken(ctx context.Context, externalUserID 
 }
 
 func (c BridgeClient) CreateBridgeConnectSession(ctx context.Context, accessToken string, request *BridgeConnectSessionRequest) (BridgeConnectSession, error) {
-	body, err := json.Marshal(request)
-	if err != nil {
-		return BridgeConnectSession{}, err
-	}
-	req, err := c.NewRequest(ctx, http.MethodPost, "/aggregation/connect-sessions", accessToken, body)
-	if err != nil {
-		return BridgeConnectSession{}, err
-	}
 	var response BridgeConnectSession
-	if err := c.doBridge(req, &response); err != nil {
+	if err := c.doBridgeJSON(ctx, http.MethodPost, "/aggregation/connect-sessions", accessToken, request, &response); err != nil {
 		return BridgeConnectSession{}, err
 	}
 	return response, nil
@@ -460,6 +387,22 @@ func (c BridgeClient) ListBridgeTransactions(ctx context.Context, accessToken, s
 		})
 	}
 	return transactions, nil
+}
+
+func (c BridgeClient) doBridgeJSON(ctx context.Context, method, path, accessToken string, input, output any) error {
+	var body []byte
+	if input != nil {
+		encoded, err := json.Marshal(input)
+		if err != nil {
+			return err
+		}
+		body = encoded
+	}
+	req, err := c.NewRequest(ctx, method, path, accessToken, body)
+	if err != nil {
+		return err
+	}
+	return c.doBridge(req, output)
 }
 
 func (c BridgeClient) doBridge(req *http.Request, output any) error {

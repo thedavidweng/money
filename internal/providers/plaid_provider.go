@@ -27,6 +27,25 @@ type PlaidPublicTokenExchangeResult struct {
 	ItemID      string
 }
 
+type batchTransactionSink interface {
+	UpsertTransactions(ctx context.Context, transactions []Transaction) error
+}
+
+func upsertTransactions(ctx context.Context, sink SyncSink, transactions []Transaction) error {
+	if len(transactions) == 0 {
+		return nil
+	}
+	if batch, ok := sink.(batchTransactionSink); ok {
+		return batch.UpsertTransactions(ctx, transactions)
+	}
+	for i := range transactions {
+		if err := sink.UpsertTransaction(ctx, &transactions[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type plaidProvider struct {
 	cfg    config.ProviderConfig
 	client plaidClient
@@ -215,21 +234,23 @@ func (p plaidProvider) Sync(ctx context.Context, item *ProviderItem, sink SyncSi
 			return SyncResult{}, err
 		}
 		added := page.GetAdded()
+		addedTxns := make([]Transaction, 0, len(added))
 		for i := range added {
-			txn := mapPlaidSDKTransaction(item.ID, &added[i])
-			if err := sink.UpsertTransaction(ctx, &txn); err != nil {
-				return SyncResult{}, err
-			}
-			result.TransactionsAdded++
+			addedTxns = append(addedTxns, mapPlaidSDKTransaction(item.ID, &added[i]))
 		}
+		if err := upsertTransactions(ctx, sink, addedTxns); err != nil {
+			return SyncResult{}, err
+		}
+		result.TransactionsAdded += len(addedTxns)
 		modified := page.GetModified()
+		modifiedTxns := make([]Transaction, 0, len(modified))
 		for i := range modified {
-			txn := mapPlaidSDKTransaction(item.ID, &modified[i])
-			if err := sink.UpsertTransaction(ctx, &txn); err != nil {
-				return SyncResult{}, err
-			}
-			result.TransactionsModified++
+			modifiedTxns = append(modifiedTxns, mapPlaidSDKTransaction(item.ID, &modified[i]))
 		}
+		if err := upsertTransactions(ctx, sink, modifiedTxns); err != nil {
+			return SyncResult{}, err
+		}
+		result.TransactionsModified += len(modifiedTxns)
 		for _, removed := range page.GetRemoved() {
 			if err := sink.MarkTransactionRemoved(ctx, item.ID, removed.GetTransactionId()); err != nil {
 				return SyncResult{}, err

@@ -2,8 +2,10 @@ package providers
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"testing"
+	"time"
 )
 
 func TestPlaidClientUsesOfficialSDKAndDirectEnvironment(t *testing.T) {
@@ -84,5 +86,30 @@ func TestBridgeClientBuildsVersionedAuthenticatedRequest(t *testing.T) {
 	}
 	if req.Header.Get("Authorization") != "Bearer access-token" {
 		t.Fatalf("Authorization = %q", req.Header.Get("Authorization"))
+	}
+}
+
+func TestPlaidClientSetsHTTPTimeout(t *testing.T) {
+	client, err := NewPlaidClient(PlaidClientConfig{ClientID: "client-id", Secret: "secret"})
+	if err != nil {
+		t.Fatalf("new plaid client: %v", err)
+	}
+	if client.Configuration.HTTPClient == nil || client.Configuration.HTTPClient.Timeout != 30*time.Second {
+		t.Fatalf("HTTP client timeout = %#v", client.Configuration.HTTPClient)
+	}
+}
+
+func TestWrapPlaidError(t *testing.T) {
+	underlying := errors.New("boom")
+	wrapped := wrapPlaidError(&http.Response{StatusCode: 429, Status: "429 Too Many Requests"}, underlying)
+	apiErr, ok := wrapped.(ProviderAPIError)
+	if !ok {
+		t.Fatalf("wrapped error type = %T", wrapped)
+	}
+	if apiErr.Provider != "plaid" || apiErr.StatusCode != 429 || apiErr.Code != "429 Too Many Requests" || apiErr.Message != "boom" {
+		t.Fatalf("apiErr = %#v", apiErr)
+	}
+	if got := wrapPlaidError(nil, underlying); got != underlying {
+		t.Fatalf("nil response should pass through, got %v", got)
 	}
 }

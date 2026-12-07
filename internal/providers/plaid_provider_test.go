@@ -448,3 +448,93 @@ func nullablePlaidAccountSubtype(value plaid.AccountSubtype) plaid.NullableAccou
 	nullable.Set(&value)
 	return nullable
 }
+
+type batchRecordingSyncSink struct {
+	recordingSyncSink
+	batches [][]Transaction
+}
+
+func (s *batchRecordingSyncSink) UpsertTransactions(ctx context.Context, transactions []Transaction) error {
+	s.batches = append(s.batches, transactions)
+	for i := range transactions {
+		txn := transactions[i]
+		s.calls = append(s.calls, "transaction:"+txn.ProviderTransactionID)
+		s.transactions = append(s.transactions, txn)
+	}
+	return nil
+}
+
+func TestPlaidProviderSyncFlushesTransactionsInBatchesWhenSinkSupportsIt(t *testing.T) {
+	currency := nullablePlaidString("USD")
+	client := &fakePlaidLinkTokenClient{
+		transactionPages: []plaid.TransactionsSyncResponse{{
+			Added: []plaid.Transaction{
+				{AccountId: "acc_1", Amount: 1, IsoCurrencyCode: currency, Date: "2026-05-10", Name: "One", TransactionId: "tx_1"},
+				{AccountId: "acc_1", Amount: 2, IsoCurrencyCode: currency, Date: "2026-05-10", Name: "Two", TransactionId: "tx_2"},
+			},
+			Modified: []plaid.Transaction{
+				{AccountId: "acc_1", Amount: 3, IsoCurrencyCode: currency, Date: "2026-05-11", Name: "Three", TransactionId: "tx_3"},
+			},
+			NextCursor: "cursor-next",
+			HasMore:    false,
+		}},
+	}
+	provider := plaidProvider{
+		cfg:    config.ProviderConfig{Fields: map[string]string{"client_id": "client-id", "secret": "secret"}},
+		client: client,
+	}
+	sink := &batchRecordingSyncSink{}
+
+	result, err := provider.Sync(context.Background(), &ProviderItem{
+		ID:                   "pi_1",
+		EncryptedAccessToken: []byte("access-token"),
+	}, sink)
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if len(sink.batches) != 2 {
+		t.Fatalf("batches = %#v", sink.batches)
+	}
+	if len(sink.batches[0]) != 2 || sink.batches[0][0].ProviderTransactionID != "tx_1" || sink.batches[0][1].ProviderTransactionID != "tx_2" {
+		t.Fatalf("added batch = %#v", sink.batches[0])
+	}
+	if len(sink.batches[1]) != 1 || sink.batches[1][0].ProviderTransactionID != "tx_3" {
+		t.Fatalf("modified batch = %#v", sink.batches[1])
+	}
+	if result.TransactionsAdded != 2 || result.TransactionsModified != 1 {
+		t.Fatalf("result = %#v", result)
+	}
+}
+
+func TestPlaidProviderSyncFallsBackToSingleUpserts(t *testing.T) {
+	currency := nullablePlaidString("USD")
+	client := &fakePlaidLinkTokenClient{
+		transactionPages: []plaid.TransactionsSyncResponse{{
+			Added: []plaid.Transaction{
+				{AccountId: "acc_1", Amount: 1, IsoCurrencyCode: currency, Date: "2026-05-10", Name: "One", TransactionId: "tx_1"},
+				{AccountId: "acc_1", Amount: 2, IsoCurrencyCode: currency, Date: "2026-05-10", Name: "Two", TransactionId: "tx_2"},
+			},
+			NextCursor: "cursor-next",
+			HasMore:    false,
+		}},
+	}
+	provider := plaidProvider{
+		cfg:    config.ProviderConfig{Fields: map[string]string{"client_id": "client-id", "secret": "secret"}},
+		client: client,
+	}
+	sink := &recordingSyncSink{}
+
+	result, err := provider.Sync(context.Background(), &ProviderItem{
+		ID:                   "pi_1",
+		EncryptedAccessToken: []byte("access-token"),
+	}, sink)
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if len(sink.calls) != 2 || sink.calls[0] != "transaction:tx_1" || sink.calls[1] != "transaction:tx_2" {
+		t.Fatalf("calls = %#v", sink.calls)
+	}
+	if result.TransactionsAdded != 2 {
+		t.Fatalf("result = %#v", result)
+	}
+}
