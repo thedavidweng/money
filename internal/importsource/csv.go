@@ -26,7 +26,6 @@ func (c *CSVImporter) Name() string {
 func (c *CSVImporter) Import(ctx context.Context, store ImportStore, batchID string, r io.Reader) (Result, error) {
 	reader := csv.NewReader(r)
 	reader.TrimLeadingSpace = true
-	reader.ReuseRecord = true
 
 	headerRow, err := reader.Read()
 	if err == io.EOF {
@@ -34,6 +33,23 @@ func (c *CSVImporter) Import(ctx context.Context, store ImportStore, batchID str
 	}
 	if err != nil {
 		return Result{}, ImportError{Code: "INVALID_CSV", Message: err.Error()}
+	}
+
+	// Parse every row before touching the store: a malformed record later in
+	// the file must reject the import without leaving earlier rows written.
+	var rows [][]string
+	for {
+		row, err := reader.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return Result{}, ImportError{Code: "INVALID_CSV", Message: err.Error()}
+		}
+		rows = append(rows, row)
+	}
+	if len(rows) == 0 {
+		return Result{}, ImportError{Code: "EMPTY_CSV", Message: "CSV has no data rows"}
 	}
 
 	headers := normalizeHeaders(headerRow)
@@ -65,28 +81,19 @@ func (c *CSVImporter) Import(ctx context.Context, store ImportStore, batchID str
 		return strings.TrimSpace(row[idx])
 	}
 
-	for {
-		row, err := reader.Read()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return Result{}, ImportError{Code: "INVALID_CSV", Message: err.Error()}
-		}
+	for _, row := range rows {
 		rowNum++
 		if len(row) == 0 {
 			continue
 		}
-		rowCopy := make([]string, len(row))
-		copy(rowCopy, row)
 
-		date := cellAt(rowCopy, dateIdx)
-		amountStr := cellAt(rowCopy, amountIdx)
-		name := cellAt(rowCopy, nameIdx)
-		currency := cellAt(rowCopy, currencyIdx)
+		date := cellAt(row, dateIdx)
+		amountStr := cellAt(row, amountIdx)
+		name := cellAt(row, nameIdx)
+		currency := cellAt(row, currencyIdx)
 		accountName := ""
 		if hasAccountName {
-			accountName = cellAt(rowCopy, accountNameIdx)
+			accountName = cellAt(row, accountNameIdx)
 		}
 		if accountName == "" {
 			accountName = "CSV Import"
@@ -124,7 +131,7 @@ func (c *CSVImporter) Import(ctx context.Context, store ImportStore, batchID str
 			return result, err
 		}
 
-		rowHash := hashCSVRow(rowCopy)
+		rowHash := hashCSVRow(row)
 		tx := core.Transaction{
 			ID:               txID,
 			AccountID:        acc.ID,
@@ -148,9 +155,6 @@ func (c *CSVImporter) Import(ctx context.Context, store ImportStore, batchID str
 		if len(possibleDups) > 0 {
 			result.PossibleDuplicates = append(result.PossibleDuplicates, txID)
 		}
-	}
-	if rowNum == 1 {
-		return Result{}, ImportError{Code: "EMPTY_CSV", Message: "CSV has no data rows"}
 	}
 
 	return result, nil

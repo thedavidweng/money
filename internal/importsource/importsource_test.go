@@ -301,3 +301,26 @@ func BenchmarkCSVImport(b *testing.B) {
 		}
 	}
 }
+
+func TestCSVImporter_Import_InvalidLaterRowWritesNothing(t *testing.T) {
+	csv := "date,amount,name,currency\n2024-01-01,10.00,Coffee,USD\n2024-01-02,5.00,\"unterminated,USD\n"
+	store := &mockImportStore{inserted: true}
+	c := &CSVImporter{}
+
+	_, err := c.Import(context.Background(), store, "batch1", strings.NewReader(csv))
+	importErr, ok := err.(ImportError)
+	if !ok || importErr.Code != "INVALID_CSV" {
+		t.Fatalf("err = %v, want INVALID_CSV", err)
+	}
+	if len(store.accounts) != 0 || len(store.transactions) != 0 {
+		t.Fatalf("store written before CSV was validated: %d accounts, %d transactions", len(store.accounts), len(store.transactions))
+	}
+}
+
+func TestCSVImporter_Import_HeaderOnlyWithMissingColumnIsEmpty(t *testing.T) {
+	_, err := (&CSVImporter{}).Import(context.Background(), &mockImportStore{}, "batch1", strings.NewReader("date,amount\n"))
+	importErr, ok := err.(ImportError)
+	if !ok || importErr.Code != "EMPTY_CSV" {
+		t.Fatalf("err = %v, want EMPTY_CSV", err)
+	}
+}
