@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.4.5](https://github.com/thedavidweng/money/compare/v0.4.4...v0.4.5) (2026-12-07)
+
+
+### Refactoring
+
+* split cli setup into doctor/configure_provider, speed up CSV imports ([#74](https://github.com/thedavidweng/money/issues/74)) ([e39d7fd](https://github.com/thedavidweng/money/commit/e39d7fdb34658a4a4a56c7f5507abc65c49dd03c))
+
 ## [0.4.4](https://github.com/thedavidweng/money/compare/v0.4.3...v0.4.4) (2026-12-04)
 
 
