@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/csv"
+	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 
@@ -24,15 +26,33 @@ func (c *CSVImporter) Name() string {
 func (c *CSVImporter) Import(ctx context.Context, store ImportStore, batchID string, r io.Reader) (Result, error) {
 	reader := csv.NewReader(r)
 	reader.TrimLeadingSpace = true
-	records, err := reader.ReadAll()
+
+	headerRow, err := reader.Read()
+	if err == io.EOF {
+		return Result{}, ImportError{Code: "EMPTY_CSV", Message: "CSV has no data rows"}
+	}
 	if err != nil {
 		return Result{}, ImportError{Code: "INVALID_CSV", Message: err.Error()}
 	}
-	if len(records) < 2 {
+
+	// Parse every row before touching the store: a malformed record later in
+	// the file must reject the import without leaving earlier rows written.
+	var rows [][]string
+	for {
+		row, err := reader.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return Result{}, ImportError{Code: "INVALID_CSV", Message: err.Error()}
+		}
+		rows = append(rows, row)
+	}
+	if len(rows) == 0 {
 		return Result{}, ImportError{Code: "EMPTY_CSV", Message: "CSV has no data rows"}
 	}
 
-	headers := normalizeHeaders(records[0])
+	headers := normalizeHeaders(headerRow)
 	colIndex := make(map[string]int)
 	for i, h := range headers {
 		colIndex[h] = i
@@ -44,27 +64,44 @@ func (c *CSVImporter) Import(ctx context.Context, store ImportStore, batchID str
 			return Result{}, ImportError{Code: "MISSING_COLUMN", Message: fmt.Sprintf("required column %q not found", col)}
 		}
 	}
+	dateIdx := colIndex["date"]
+	amountIdx := colIndex["amount"]
+	nameIdx := colIndex["name"]
+	currencyIdx := colIndex["currency"]
+	accountNameIdx, hasAccountName := colIndex["account_name"]
 
 	var result Result
 	accountsByName := make(map[string]core.Account)
+	rowNum := 1
 
-	for i, row := range records[1:] {
+	cellAt := func(row []string, idx int) string {
+		if idx >= len(row) {
+			return ""
+		}
+		return strings.TrimSpace(row[idx])
+	}
+
+	for _, row := range rows {
+		rowNum++
 		if len(row) == 0 {
 			continue
 		}
 
-		date := getCell(row, colIndex, "date")
-		amountStr := getCell(row, colIndex, "amount")
-		name := getCell(row, colIndex, "name")
-		currency := getCell(row, colIndex, "currency")
-		accountName := getCell(row, colIndex, "account_name")
+		date := cellAt(row, dateIdx)
+		amountStr := cellAt(row, amountIdx)
+		name := cellAt(row, nameIdx)
+		currency := cellAt(row, currencyIdx)
+		accountName := ""
+		if hasAccountName {
+			accountName = cellAt(row, accountNameIdx)
+		}
 		if accountName == "" {
 			accountName = "CSV Import"
 		}
 
 		amountMinor, err := parseCSVAmount(amountStr)
 		if err != nil {
-			result.DuplicatesSkipped++ // count parse failures as skipped
+			result.DuplicatesSkipped++
 			continue
 		}
 
@@ -108,7 +145,7 @@ func (c *CSVImporter) Import(ctx context.Context, store ImportStore, batchID str
 
 		inserted, possibleDups, err := store.UpsertImportedTransaction(ctx, &tx, rowHash)
 		if err != nil {
-			return result, fmt.Errorf("upsert transaction row %d: %w", i+2, err)
+			return result, fmt.Errorf("upsert transaction row %d: %w", rowNum, err)
 		}
 		if !inserted {
 			result.DuplicatesSkipped++
@@ -146,24 +183,27 @@ func parseCSVAmount(amount string) (int64, error) {
 	if amount == "" {
 		return 0, fmt.Errorf("amount is empty")
 	}
-	// Remove currency symbols and thousands separators
-	amount = strings.ReplaceAll(amount, ",", "")
-	amount = strings.ReplaceAll(amount, "$", "")
-	amount = strings.ReplaceAll(amount, "£", "")
-	amount = strings.ReplaceAll(amount, "€", "")
-
-	// Parse as float then convert to minor units
-	f, err := strconv.ParseFloat(amount, 64)
+	var b strings.Builder
+	b.Grow(len(amount))
+	for _, r := range amount {
+		switch r {
+		case ',', '$', '\u00a3', '\u20ac':
+		default:
+			b.WriteRune(r)
+		}
+	}
+	f, err := strconv.ParseFloat(b.String(), 64)
 	if err != nil {
 		return 0, fmt.Errorf("invalid amount %q", amount)
 	}
-	return int64(f * 100), nil
+	return int64(math.Round(f * 100)), nil
 }
 
 func hashCSVRow(row []string) string {
 	h := sha256.New()
 	for _, cell := range row {
-		_, _ = fmt.Fprintf(h, "%s\n", cell)
+		_, _ = h.Write([]byte(cell))
+		_, _ = h.Write([]byte{'\n'})
 	}
-	return fmt.Sprintf("%x", h.Sum(nil))[:16]
+	return hex.EncodeToString(h.Sum(nil))[:16]
 }
