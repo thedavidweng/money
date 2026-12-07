@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"time"
 
 	"github.com/thedavidweng/money/internal/core"
@@ -158,6 +159,18 @@ func mapMonarchType(monarchType string) string {
 
 func hashMonarchRow(mt *monarchTransaction) string {
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%s|%s|%s|%d|%s|%s|%t", mt.ID, mt.AccountID, mt.Date, int64(mt.Amount*100), mt.Currency, mt.Name, mt.Pending)
+	_, _ = io.WriteString(h, mt.ID)
+	_, _ = io.WriteString(h, "|")
+	_, _ = io.WriteString(h, mt.AccountID)
+	_, _ = io.WriteString(h, "|")
+	_, _ = io.WriteString(h, mt.Date)
+	_, _ = io.WriteString(h, "|")
+	_, _ = io.WriteString(h, strconv.FormatInt(int64(mt.Amount*100), 10))
+	_, _ = io.WriteString(h, "|")
+	_, _ = io.WriteString(h, mt.Currency)
+	_, _ = io.WriteString(h, "|")
+	_, _ = io.WriteString(h, mt.Name)
+	_, _ = io.WriteString(h, "|")
+	_, _ = io.WriteString(h, strconv.FormatBool(mt.Pending))
 	return hex.EncodeToString(h.Sum(nil))
 }

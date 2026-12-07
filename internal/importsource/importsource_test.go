@@ -274,3 +274,30 @@ func TestRegistry(t *testing.T) {
 		t.Errorf("Names() = %v, want [csv]", names)
 	}
 }
+
+type benchImportStore struct{}
+
+func (benchImportStore) UpsertImportedAccount(ctx context.Context, account *core.Account) error {
+	return nil
+}
+
+func (benchImportStore) UpsertImportedTransaction(ctx context.Context, tx *core.Transaction, sourceRowHash string) (inserted bool, duplicateIDs []string, err error) {
+	return true, nil, nil
+}
+
+func BenchmarkCSVImport(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("date,amount,name,currency,account_name\n")
+	for i := 0; i < 2000; i++ {
+		sb.WriteString("2024-01-15,-42.99,Grocery Store Purchase Number One,USD,Checking\n")
+	}
+	data := sb.String()
+	c := &CSVImporter{}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := c.Import(context.Background(), benchImportStore{}, "bench", strings.NewReader(data)); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

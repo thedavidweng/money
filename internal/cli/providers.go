@@ -264,36 +264,8 @@ func validatePlaidLoginOverwrite(state *runtimeState, meta config.Metadata, opts
 		return nil
 	}
 	message := fmt.Sprintf("Plaid %s credentials already exist; rerun with --force to overwrite them with %s credentials.", fields["environment"], opts.Environment)
-	if state.json || state.stdin == nil {
-		return &cliError{
-			command:   opts.CommandName,
-			code:      "CONFIRMATION_REQUIRED",
-			message:   message,
-			category:  contracts.CategorySafety,
-			retryable: false,
-			exitCode:  10,
-		}
-	}
-	selector := state.prompter
-	if selector == nil {
-		selector = prompt.HuhSelector{Input: state.stdin, Output: stderr}
-	}
-	choice, err := selector.Select("Overwrite existing Plaid credentials?", []prompt.Choice{
-		{Label: "No, keep existing credentials", Value: "no"},
-		{Label: "Yes, overwrite credentials", Value: "yes"},
-	})
-	if err != nil {
+	if err := requireOverwriteConfirmation(state, stderr, opts.CommandName, "Overwrite existing Plaid credentials?", message); err != nil {
 		return err
-	}
-	if choice != "yes" {
-		return &cliError{
-			command:   opts.CommandName,
-			code:      "CONFIRMATION_REQUIRED",
-			message:   message,
-			category:  contracts.CategorySafety,
-			retryable: false,
-			exitCode:  10,
-		}
 	}
 	opts.Force = true
 	return nil
