@@ -153,6 +153,118 @@ func TestSyncPartialFailureCoversPlaidAndBridgeItems(t *testing.T) {
 	}
 }
 
+func TestSyncBackfillUsesBatchUpsertWhenAvailable(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.OpenEncrypted(ctx, t.TempDir()+"/money.db", []byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	seedBackfillItemAndAccount(t, ctx, db)
+
+	provider := &fakeSyncProvider{
+		result: providers.SyncResult{Provider: "plaid"},
+		backfill: []providers.Transaction{
+			{ProviderItemID: "pi_backfill", ProviderTransactionID: "tx_backfill_1", ProviderAccountID: "acc_backfill", Date: "2026-06-01", AmountMinorUnits: -100, Name: "Backfill one", Currency: "USD"},
+			{ProviderItemID: "pi_backfill", ProviderTransactionID: "tx_backfill_2", ProviderAccountID: "acc_backfill", Date: "2026-06-02", AmountMinorUnits: -200, Name: "Backfill two", Currency: "USD"},
+		},
+	}
+	target := &batchTrackingStore{SQLiteStore: db}
+	result, err := Sync(ctx, target, fakeRegistry{provider: provider}, Options{Provider: "plaid", StartDate: "2026-06-01", EndDate: "2026-06-30"})
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if target.batchCalls != 1 || target.singleCalls != 0 {
+		t.Fatalf("batch calls = %d, single calls = %d; want 1 batch and 0 single", target.batchCalls, target.singleCalls)
+	}
+	if len(result.Items) != 1 || result.Items[0].TransactionsAdded != 2 {
+		t.Fatalf("result = %#v", result)
+	}
+}
+
+func TestSyncBackfillFallsBackToSingleUpserts(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.OpenEncrypted(ctx, t.TempDir()+"/money.db", []byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	seedBackfillItemAndAccount(t, ctx, db)
+
+	provider := &fakeSyncProvider{
+		result: providers.SyncResult{Provider: "plaid"},
+		backfill: []providers.Transaction{
+			{ProviderItemID: "pi_backfill", ProviderTransactionID: "tx_backfill_1", ProviderAccountID: "acc_backfill", Date: "2026-06-01", AmountMinorUnits: -100, Name: "Backfill one", Currency: "USD"},
+			{ProviderItemID: "pi_backfill", ProviderTransactionID: "tx_backfill_2", ProviderAccountID: "acc_backfill", Date: "2026-06-02", AmountMinorUnits: -200, Name: "Backfill two", Currency: "USD"},
+		},
+	}
+	target := &singleTrackingStore{Store: db}
+	result, err := Sync(ctx, target, fakeRegistry{provider: provider}, Options{Provider: "plaid", StartDate: "2026-06-01", EndDate: "2026-06-30"})
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if target.singleCalls != 2 {
+		t.Fatalf("single calls = %d, want 2", target.singleCalls)
+	}
+	if len(result.Items) != 1 || result.Items[0].TransactionsAdded != 2 {
+		t.Fatalf("result = %#v", result)
+	}
+}
+
+func seedBackfillItemAndAccount(t *testing.T, ctx context.Context, db *store.SQLiteStore) {
+	t.Helper()
+	if err := db.StoreLinkedProviderItem(ctx, &store.LinkedProviderItem{
+		Institution: store.LinkedInstitution{ID: "inst_backfill", Name: "Backfill Bank", Provider: "plaid", ProviderInstitutionID: "ins_backfill"},
+		Item: store.LinkedItem{
+			ID:                     "pi_backfill",
+			Provider:               "plaid",
+			InstitutionID:          "inst_backfill",
+			ProviderExternalItemID: "item_backfill",
+			EncryptedAccessToken:   []byte("token"),
+			Status:                 "active",
+			Products:               []string{"transactions"},
+		},
+	}); err != nil {
+		t.Fatalf("store linked item: %v", err)
+	}
+	if err := db.UpsertAccount(ctx, &providers.FinancialAccount{
+		ProviderItemID:    "pi_backfill",
+		ProviderAccountID: "acc_backfill",
+		Name:              "Backfill Checking",
+		Type:              "depository",
+		Subtype:           "checking",
+		Currency:          "USD",
+	}); err != nil {
+		t.Fatalf("upsert account: %v", err)
+	}
+}
+
+type batchTrackingStore struct {
+	*store.SQLiteStore
+	batchCalls  int
+	singleCalls int
+}
+
+func (s *batchTrackingStore) UpsertTransactions(ctx context.Context, transactions []providers.Transaction) error {
+	s.batchCalls++
+	return s.SQLiteStore.UpsertTransactions(ctx, transactions)
+}
+
+func (s *batchTrackingStore) UpsertTransaction(ctx context.Context, transaction *providers.Transaction) error {
+	s.singleCalls++
+	return s.SQLiteStore.UpsertTransaction(ctx, transaction)
+}
+
+type singleTrackingStore struct {
+	store.Store
+	singleCalls int
+}
+
+func (s *singleTrackingStore) UpsertTransaction(ctx context.Context, transaction *providers.Transaction) error {
+	s.singleCalls++
+	return s.Store.UpsertTransaction(ctx, transaction)
+}
+
 type fakeRegistry struct {
 	provider  providers.Provider
 	providers map[string]providers.Provider
@@ -174,6 +286,7 @@ type fakeSyncProvider struct {
 	item       providers.ProviderItem
 	result     providers.SyncResult
 	failByItem map[string]error
+	backfill   []providers.Transaction
 }
 
 func (p *fakeSyncProvider) Name() string {
@@ -205,4 +318,8 @@ func (p *fakeSyncProvider) Sync(ctx context.Context, item *providers.ProviderIte
 		return providers.SyncResult{}, err
 	}
 	return p.result, nil
+}
+
+func (p *fakeSyncProvider) QueryTransactions(ctx context.Context, item *providers.ProviderItem, startDate, endDate string) ([]providers.Transaction, error) {
+	return p.backfill, nil
 }
