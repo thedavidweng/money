@@ -2,8 +2,10 @@ package providers
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"testing"
+	"time"
 )
 
 func TestPlaidClientUsesOfficialSDKAndDirectEnvironment(t *testing.T) {
@@ -28,6 +30,25 @@ func TestPlaidClientUsesOfficialSDKAndDirectEnvironment(t *testing.T) {
 	}
 	if client.Configuration.DefaultHeader["PLAID-SECRET"] != "secret" {
 		t.Fatal("PLAID-SECRET header was not set")
+	}
+	if client.Configuration.HTTPClient == nil || client.Configuration.HTTPClient.Timeout != 30*time.Second {
+		t.Fatalf("Plaid HTTP client timeout = %v", client.Configuration.HTTPClient)
+	}
+}
+
+func TestWrapPlaidErrorPreservesProviderAPIErrorFields(t *testing.T) {
+	cause := errors.New("plaid request failed")
+	wrapped := wrapPlaidError(&http.Response{StatusCode: http.StatusBadRequest, Status: "400 Bad Request"}, cause)
+
+	var apiErr ProviderAPIError
+	if !errors.As(wrapped, &apiErr) {
+		t.Fatalf("wrapped error type = %T", wrapped)
+	}
+	if apiErr.Provider != "plaid" || apiErr.StatusCode != http.StatusBadRequest || apiErr.Code != "400 Bad Request" || apiErr.Message != cause.Error() {
+		t.Fatalf("api error = %#v", apiErr)
+	}
+	if unwrapped := wrapPlaidError(nil, cause); !errors.Is(unwrapped, cause) {
+		t.Fatalf("unwrapped error = %v", unwrapped)
 	}
 }
 
