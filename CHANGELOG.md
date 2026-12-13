@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.4.6](https://github.com/thedavidweng/money/compare/v0.4.5...v0.4.6) (2026-12-13)
+
+
+### Performance
+
+* batch transaction upserts and deduplicate syncer ([#78](https://github.com/thedavidweng/money/issues/78)) ([35a5f90](https://github.com/thedavidweng/money/commit/35a5f90edc240b73ffd0e28cdfdd6dc77531aa86))
+* **store:** decompose SQLite store and batch rule updates ([#79](https://github.com/thedavidweng/money/issues/79)) ([447fa81](https://github.com/thedavidweng/money/commit/447fa8116a0df57f77a9278a5d8619c8a1b02d65))
+
+
+### Refactoring
+
+* deduplicate provider clients and batch sync writes ([#80](https://github.com/thedavidweng/money/issues/80)) ([791d548](https://github.com/thedavidweng/money/commit/791d548851eb15986d3e67fd30939916cb5517ed))
+
 ## [0.4.5](https://github.com/thedavidweng/money/compare/v0.4.4...v0.4.5) (2026-12-07)
 
 
