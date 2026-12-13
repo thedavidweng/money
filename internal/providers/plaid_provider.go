@@ -22,6 +22,25 @@ type plaidClient interface {
 	GetLiabilities(ctx context.Context, accessToken string) (plaid.LiabilitiesGetResponse, error)
 }
 
+type batchTransactionSink interface {
+	UpsertTransactions(context.Context, []Transaction) error
+}
+
+func upsertTransactions(ctx context.Context, sink SyncSink, transactions []Transaction) error {
+	if len(transactions) == 0 {
+		return nil
+	}
+	if batchSink, ok := sink.(batchTransactionSink); ok {
+		return batchSink.UpsertTransactions(ctx, transactions)
+	}
+	for i := range transactions {
+		if err := sink.UpsertTransaction(ctx, &transactions[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type PlaidPublicTokenExchangeResult struct {
 	AccessToken string
 	ItemID      string
@@ -215,21 +234,23 @@ func (p plaidProvider) Sync(ctx context.Context, item *ProviderItem, sink SyncSi
 			return SyncResult{}, err
 		}
 		added := page.GetAdded()
+		addedTransactions := make([]Transaction, 0, len(added))
 		for i := range added {
-			txn := mapPlaidSDKTransaction(item.ID, &added[i])
-			if err := sink.UpsertTransaction(ctx, &txn); err != nil {
-				return SyncResult{}, err
-			}
-			result.TransactionsAdded++
+			addedTransactions = append(addedTransactions, mapPlaidSDKTransaction(item.ID, &added[i]))
 		}
 		modified := page.GetModified()
+		modifiedTransactions := make([]Transaction, 0, len(modified))
 		for i := range modified {
-			txn := mapPlaidSDKTransaction(item.ID, &modified[i])
-			if err := sink.UpsertTransaction(ctx, &txn); err != nil {
-				return SyncResult{}, err
-			}
-			result.TransactionsModified++
+			modifiedTransactions = append(modifiedTransactions, mapPlaidSDKTransaction(item.ID, &modified[i]))
 		}
+		transactions := make([]Transaction, 0, len(addedTransactions)+len(modifiedTransactions))
+		transactions = append(transactions, addedTransactions...)
+		transactions = append(transactions, modifiedTransactions...)
+		if err := upsertTransactions(ctx, sink, transactions); err != nil {
+			return SyncResult{}, err
+		}
+		result.TransactionsAdded += len(addedTransactions)
+		result.TransactionsModified += len(modifiedTransactions)
 		for _, removed := range page.GetRemoved() {
 			if err := sink.MarkTransactionRemoved(ctx, item.ID, removed.GetTransactionId()); err != nil {
 				return SyncResult{}, err
