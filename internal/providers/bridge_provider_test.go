@@ -168,8 +168,8 @@ func TestBridgeProviderSyncFlushesTransactionsWithBatchUpserts(t *testing.T) {
 		authToken: BridgeAuthToken{AccessToken: "bridge-access", ExternalUserID: "bridge-user"},
 		transactions: []BridgeSyncTransaction{
 			{ID: "tx_1", AccountID: "acc_1", Date: "2026-05-10", UpdatedAt: "2026-05-10T11:00:00Z", Amount: -12.34, Description: "Lunch", Currency: "EUR"},
-			{ID: "tx_2", AccountID: "acc_1", Date: "2026-05-10", UpdatedAt: "2026-05-10T11:30:00Z", Amount: 20, Description: "Refund", Currency: "EUR"},
-			{ID: "tx_deleted", AccountID: "acc_1", UpdatedAt: "2026-05-10T12:00:00Z", Deleted: true},
+			{ID: "tx_deleted", AccountID: "acc_1", UpdatedAt: "2026-05-10T11:30:00Z", Deleted: true},
+			{ID: "tx_2", AccountID: "acc_1", Date: "2026-05-10", UpdatedAt: "2026-05-10T12:00:00Z", Amount: 20, Description: "Refund", Currency: "EUR"},
 		},
 	}
 	provider := bridgeProvider{
@@ -189,13 +189,13 @@ func TestBridgeProviderSyncFlushesTransactionsWithBatchUpserts(t *testing.T) {
 		t.Fatalf("sync: %v", err)
 	}
 
-	if len(sink.batches) != 1 || len(sink.batches[0]) != 2 {
+	if len(sink.batches) != 2 || len(sink.batches[0]) != 1 || len(sink.batches[1]) != 1 {
 		t.Fatalf("batches = %#v", sink.batches)
 	}
-	if sink.batches[0][0].ProviderTransactionID != "tx_1" || sink.batches[0][1].ProviderTransactionID != "tx_2" {
-		t.Fatalf("batch = %#v", sink.batches[0])
+	if sink.batches[0][0].ProviderTransactionID != "tx_1" || sink.batches[1][0].ProviderTransactionID != "tx_2" {
+		t.Fatalf("batches = %#v", sink.batches)
 	}
-	if len(sink.calls) != 2 || sink.calls[0] != "removed:tx_deleted" || sink.calls[1] != "batch" {
+	if len(sink.calls) != 3 || sink.calls[0] != "batch" || sink.calls[1] != "removed:tx_deleted" || sink.calls[2] != "batch" {
 		t.Fatalf("calls = %#v", sink.calls)
 	}
 	if result.TransactionsModified != 2 || result.TransactionsRemoved != 1 || result.NextTransactionCursor != "2026-05-10T12:00:00Z" {

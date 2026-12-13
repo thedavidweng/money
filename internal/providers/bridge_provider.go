@@ -222,12 +222,33 @@ func (p bridgeProvider) Sync(ctx context.Context, item *ProviderItem, sink SyncS
 	if useBatch {
 		mapped = make([]Transaction, 0, len(transactions))
 	}
+	flushMapped := func() error {
+		if len(mapped) == 0 {
+			return nil
+		}
+		flushing := mapped
+		mapped = nil
+		if err := batchSink.UpsertTransactions(ctx, flushing); err != nil {
+			return err
+		}
+		if item.TransactionCursor == "" {
+			result.TransactionsAdded += len(flushing)
+		} else {
+			result.TransactionsModified += len(flushing)
+		}
+		return nil
+	}
 	for i := range transactions {
 		transaction := &transactions[i]
 		if transaction.UpdatedAt > nextCursor {
 			nextCursor = transaction.UpdatedAt
 		}
 		if transaction.Deleted {
+			if useBatch {
+				if err := flushMapped(); err != nil {
+					return SyncResult{}, err
+				}
+			}
 			if err := sink.MarkTransactionRemoved(ctx, item.ID, transaction.ID); err != nil {
 				return SyncResult{}, err
 			}
@@ -249,15 +270,8 @@ func (p bridgeProvider) Sync(ctx context.Context, item *ProviderItem, sink SyncS
 		}
 	}
 	if useBatch {
-		if len(mapped) > 0 {
-			if err := batchSink.UpsertTransactions(ctx, mapped); err != nil {
-				return SyncResult{}, err
-			}
-		}
-		if item.TransactionCursor == "" {
-			result.TransactionsAdded += len(mapped)
-		} else {
-			result.TransactionsModified += len(mapped)
+		if err := flushMapped(); err != nil {
+			return SyncResult{}, err
 		}
 	}
 	result.NextTransactionCursor = nextCursor
