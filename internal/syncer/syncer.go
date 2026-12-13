@@ -83,30 +83,14 @@ func syncOne(ctx context.Context, target store.Store, registry Registry, linked 
 	itemResult := ItemResult{Provider: linked.Provider, ProviderItemID: linked.ID, Status: "ok"}
 	provider, ok := registry.Get(linked.Provider)
 	if !ok {
-		itemResult.Status = "error"
-		itemResult.ErrorCode = "PROVIDER_NOT_REGISTERED"
-		itemResult.ErrorMessage = fmt.Sprintf("provider %q is not registered", linked.Provider)
-		recordSyncRun(ctx, target, &itemResult, started)
-		return itemResult
+		return failItem(ctx, target, &itemResult, started, "PROVIDER_NOT_REGISTERED", fmt.Sprintf("provider %q is not registered", linked.Provider))
 	}
-	syncResult, err := provider.Sync(ctx, &providers.ProviderItem{
-		ID:                     linked.ID,
-		Provider:               linked.Provider,
-		InstitutionID:          linked.InstitutionID,
-		ProviderExternalItemID: linked.ProviderExternalItemID,
-		EncryptedAccessToken:   linked.EncryptedAccessToken,
-		TransactionCursor:      linked.TransactionCursor,
-		ExternalUserID:         linked.ExternalUserID,
-		Status:                 linked.Status,
-		Products:               linked.Products,
-	}, target)
+
+	providerItem := toProviderItem(linked, linked.TransactionCursor)
+	syncResult, err := provider.Sync(ctx, &providerItem, target)
 	if err != nil {
 		classified := providers.ClassifyProviderError(linked.Provider, err)
-		itemResult.Status = "error"
-		itemResult.ErrorCode = classified.Code
-		itemResult.ErrorMessage = classified.Message
-		recordSyncRun(ctx, target, &itemResult, started)
-		return itemResult
+		return failItem(ctx, target, &itemResult, started, classified.Code, classified.Message)
 	}
 	itemResult.AccountsSeen = syncResult.AccountsSeen
 	itemResult.TransactionsAdded = syncResult.TransactionsAdded
@@ -118,152 +102,101 @@ func syncOne(ctx context.Context, target store.Store, registry Registry, linked 
 	// If a date range is specified and the provider supports TransactionQuerier, backfill transactions for that range.
 	if startDate != "" && endDate != "" {
 		if querier, ok := provider.(providers.TransactionQuerier); ok {
-			backfillTxs, err := querier.QueryTransactions(ctx, &providers.ProviderItem{
-				ID:                     linked.ID,
-				Provider:               linked.Provider,
-				InstitutionID:          linked.InstitutionID,
-				ProviderExternalItemID: linked.ProviderExternalItemID,
-				EncryptedAccessToken:   linked.EncryptedAccessToken,
-				TransactionCursor:      linked.TransactionCursor,
-				ExternalUserID:         linked.ExternalUserID,
-				Status:                 linked.Status,
-				Products:               linked.Products,
-			}, startDate, endDate)
+			backfillTxs, err := querier.QueryTransactions(ctx, &providerItem, startDate, endDate)
 			if err != nil {
 				classified := providers.ClassifyProviderError(linked.Provider, err)
-				itemResult.Status = "error"
-				itemResult.ErrorCode = classified.Code
-				itemResult.ErrorMessage = "date-range backfill failed: " + classified.Message
-				recordSyncRun(ctx, target, &itemResult, started)
-				return itemResult
+				return failItem(ctx, target, &itemResult, started, classified.Code, "date-range backfill failed: "+classified.Message)
 			}
-			for i := range backfillTxs {
-				if err := target.UpsertTransaction(ctx, &backfillTxs[i]); err != nil {
-					itemResult.Status = "error"
-					itemResult.ErrorCode = "BACKFILL_TRANSACTION_UPSERT_FAILED"
-					itemResult.ErrorMessage = err.Error()
-					recordSyncRun(ctx, target, &itemResult, started)
-					return itemResult
+			if len(backfillTxs) > 0 {
+				if batcher, ok := target.(interface {
+					UpsertTransactions(context.Context, []providers.Transaction) error
+				}); ok {
+					if err := batcher.UpsertTransactions(ctx, backfillTxs); err != nil {
+						return failItem(ctx, target, &itemResult, started, "BACKFILL_TRANSACTION_UPSERT_FAILED", err.Error())
+					}
+					itemResult.TransactionsAdded += len(backfillTxs)
+				} else {
+					for i := range backfillTxs {
+						if err := target.UpsertTransaction(ctx, &backfillTxs[i]); err != nil {
+							return failItem(ctx, target, &itemResult, started, "BACKFILL_TRANSACTION_UPSERT_FAILED", err.Error())
+						}
+						itemResult.TransactionsAdded++
+					}
 				}
-				itemResult.TransactionsAdded++
 			}
 		}
 	}
 
 	// Sync investment holdings if provider supports them and the item has the product.
 	if holder, ok := provider.(providers.HoldingQuerier); ok && hasProduct(linked.Products, "investments") {
-		holdings, err := holder.QueryHoldings(ctx, providers.ProviderItem{
-			ID:                     linked.ID,
-			Provider:               linked.Provider,
-			InstitutionID:          linked.InstitutionID,
-			ProviderExternalItemID: linked.ProviderExternalItemID,
-			EncryptedAccessToken:   linked.EncryptedAccessToken,
-			TransactionCursor:      linked.TransactionCursor,
-			ExternalUserID:         linked.ExternalUserID,
-			Status:                 linked.Status,
-			Products:               linked.Products,
-		})
+		holdings, err := holder.QueryHoldings(ctx, providerItem)
 		if err != nil {
 			classified := providers.ClassifyProviderError(linked.Provider, err)
-			itemResult.Status = "error"
-			itemResult.ErrorCode = classified.Code
-			itemResult.ErrorMessage = "holdings sync failed: " + classified.Message
-			recordSyncRun(ctx, target, &itemResult, started)
-			return itemResult
+			return failItem(ctx, target, &itemResult, started, classified.Code, "holdings sync failed: "+classified.Message)
 		}
 		if err := target.ClearHoldings(ctx, linked.ID); err != nil {
-			itemResult.Status = "error"
-			itemResult.ErrorCode = "CLEAR_HOLDINGS_FAILED"
-			itemResult.ErrorMessage = err.Error()
-			recordSyncRun(ctx, target, &itemResult, started)
-			return itemResult
+			return failItem(ctx, target, &itemResult, started, "CLEAR_HOLDINGS_FAILED", err.Error())
 		}
 		for i := range holdings.Securities {
-			err := target.UpsertSecurity(ctx, &holdings.Securities[i])
-			if err == nil {
-				continue
+			if err := target.UpsertSecurity(ctx, &holdings.Securities[i]); err != nil {
+				return failItem(ctx, target, &itemResult, started, "SECURITY_UPSERT_FAILED", err.Error())
 			}
-			itemResult.Status = "error"
-			itemResult.ErrorCode = "SECURITY_UPSERT_FAILED"
-			itemResult.ErrorMessage = err.Error()
-			recordSyncRun(ctx, target, &itemResult, started)
-			return itemResult
 		}
 		for i := range holdings.Holdings {
-			err := target.UpsertHolding(ctx, linked.ID, &holdings.Holdings[i])
-			if err == nil {
-				continue
+			if err := target.UpsertHolding(ctx, linked.ID, &holdings.Holdings[i]); err != nil {
+				return failItem(ctx, target, &itemResult, started, "HOLDING_UPSERT_FAILED", err.Error())
 			}
-			itemResult.Status = "error"
-			itemResult.ErrorCode = "HOLDING_UPSERT_FAILED"
-			itemResult.ErrorMessage = err.Error()
-			recordSyncRun(ctx, target, &itemResult, started)
-			return itemResult
 		}
 	}
 
 	// Sync liabilities if provider supports them and the item has the product.
 	if liabilityQuerier, ok := provider.(providers.LiabilityQuerier); ok && hasProduct(linked.Products, "liabilities") {
-		liabilities, err := liabilityQuerier.QueryLiabilities(ctx, providers.ProviderItem{
-			ID:                     linked.ID,
-			Provider:               linked.Provider,
-			InstitutionID:          linked.InstitutionID,
-			ProviderExternalItemID: linked.ProviderExternalItemID,
-			EncryptedAccessToken:   linked.EncryptedAccessToken,
-			TransactionCursor:      linked.TransactionCursor,
-			ExternalUserID:         linked.ExternalUserID,
-			Status:                 linked.Status,
-			Products:               linked.Products,
-		})
+		liabilities, err := liabilityQuerier.QueryLiabilities(ctx, providerItem)
 		if err != nil {
 			classified := providers.ClassifyProviderError(linked.Provider, err)
-			itemResult.Status = "error"
-			itemResult.ErrorCode = classified.Code
-			itemResult.ErrorMessage = "liabilities sync failed: " + classified.Message
-			recordSyncRun(ctx, target, &itemResult, started)
-			return itemResult
+			return failItem(ctx, target, &itemResult, started, classified.Code, "liabilities sync failed: "+classified.Message)
 		}
 		if err := target.ClearLiabilities(ctx, linked.ID); err != nil {
-			itemResult.Status = "error"
-			itemResult.ErrorCode = "CLEAR_LIABILITIES_FAILED"
-			itemResult.ErrorMessage = err.Error()
-			recordSyncRun(ctx, target, &itemResult, started)
-			return itemResult
+			return failItem(ctx, target, &itemResult, started, "CLEAR_LIABILITIES_FAILED", err.Error())
 		}
 		for i := range liabilities.Liabilities {
-			err := target.UpsertLiability(ctx, linked.ID, &liabilities.Liabilities[i])
-			if err == nil {
-				continue
+			if err := target.UpsertLiability(ctx, linked.ID, &liabilities.Liabilities[i]); err != nil {
+				return failItem(ctx, target, &itemResult, started, "LIABILITY_UPSERT_FAILED", err.Error())
 			}
-			itemResult.Status = "error"
-			itemResult.ErrorCode = "LIABILITY_UPSERT_FAILED"
-			itemResult.ErrorMessage = err.Error()
-			recordSyncRun(ctx, target, &itemResult, started)
-			return itemResult
 		}
 	}
 
 	if syncResult.NextTransactionCursor != "" {
-		if err := target.UpsertProviderItem(ctx, &providers.ProviderItem{
-			ID:                     linked.ID,
-			Provider:               linked.Provider,
-			InstitutionID:          linked.InstitutionID,
-			ProviderExternalItemID: linked.ProviderExternalItemID,
-			EncryptedAccessToken:   linked.EncryptedAccessToken,
-			TransactionCursor:      syncResult.NextTransactionCursor,
-			ExternalUserID:         linked.ExternalUserID,
-			Status:                 linked.Status,
-			Products:               linked.Products,
-		}); err != nil {
-			itemResult.Status = "error"
-			itemResult.ErrorCode = "CURSOR_UPDATE_FAILED"
-			itemResult.ErrorMessage = err.Error()
-			recordSyncRun(ctx, target, &itemResult, started)
-			return itemResult
+		updatedItem := providerItem
+		updatedItem.TransactionCursor = syncResult.NextTransactionCursor
+		if err := target.UpsertProviderItem(ctx, &updatedItem); err != nil {
+			return failItem(ctx, target, &itemResult, started, "CURSOR_UPDATE_FAILED", err.Error())
 		}
 	}
 	recordSyncRun(ctx, target, &itemResult, started)
 	return itemResult
+}
+
+func toProviderItem(linked *store.LinkedItem, cursor string) providers.ProviderItem {
+	return providers.ProviderItem{
+		ID:                     linked.ID,
+		Provider:               linked.Provider,
+		InstitutionID:          linked.InstitutionID,
+		ProviderExternalItemID: linked.ProviderExternalItemID,
+		EncryptedAccessToken:   linked.EncryptedAccessToken,
+		TransactionCursor:      cursor,
+		ExternalUserID:         linked.ExternalUserID,
+		Status:                 linked.Status,
+		Products:               linked.Products,
+	}
+}
+
+func failItem(ctx context.Context, target store.Store, itemResult *ItemResult, started, code, message string) ItemResult {
+	itemResult.Status = "error"
+	itemResult.ErrorCode = code
+	itemResult.ErrorMessage = message
+	recordSyncRun(ctx, target, itemResult, started)
+	return *itemResult
 }
 
 func hasProduct(products []string, target string) bool {

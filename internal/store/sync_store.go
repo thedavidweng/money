@@ -11,7 +11,7 @@ import (
 
 func (s *SQLiteStore) UpsertAccount(ctx context.Context, account *core.FinancialAccount) error {
 	now := time.Now().UTC().Format(time.RFC3339)
-	id, err := s.localAccountIDForProviderAccount(ctx, account.ProviderItemID, account.ProviderAccountID)
+	id, err := core.NewLocalID("acc_")
 	if err != nil {
 		return err
 	}
@@ -44,46 +44,7 @@ type sqlExecer interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-func (s *SQLiteStore) UpsertTransaction(ctx context.Context, transaction *core.ProviderTransaction) error {
-	return upsertTransactionExec(ctx, s.db, transaction)
-}
-
-// UpsertTransactions inserts or updates multiple transactions in a single SQL transaction.
-func (s *SQLiteStore) UpsertTransactions(ctx context.Context, transactions []core.ProviderTransaction) error {
-	if len(transactions) == 0 {
-		return nil
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	for i := range transactions {
-		if err := upsertTransactionExec(ctx, tx, &transactions[i]); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
-// upsertTransactionExec contains the core upsert logic shared by UpsertTransaction and UpsertTransactions.
-func upsertTransactionExec(ctx context.Context, exec sqlExecer, transaction *core.ProviderTransaction) error {
-	now := time.Now().UTC().Format(time.RFC3339)
-	id, err := localTransactionIDForProviderTransaction(ctx, exec, transaction.ProviderItemID, transaction.ProviderTransactionID)
-	if err != nil {
-		return err
-	}
-	accountID, err := existingAccountIDForProviderAccount(ctx, exec, transaction.ProviderItemID, transaction.ProviderAccountID)
-	if err != nil {
-		return err
-	}
-	categorySource := "none"
-	var categoryName sql.NullString
-	if transaction.ProviderCategory != nil && *transaction.ProviderCategory != "" {
-		categorySource = "provider"
-		categoryName = sql.NullString{String: *transaction.ProviderCategory, Valid: true}
-	}
-	_, err = exec.ExecContext(ctx, `
+const transactionUpsertSQL = `
 INSERT INTO transactions (
   id, account_id, provider_item_id, provider_transaction_id, provider_account_id,
   source_kind, date, authorized_date, amount_minor_units, currency, name, merchant_name,
@@ -105,17 +66,93 @@ ON CONFLICT(provider_item_id, provider_transaction_id) DO UPDATE SET
   provider_subcategory = excluded.provider_subcategory,
   pending = excluded.pending,
   removed = 0,
-  updated_at = excluded.updated_at`,
+  updated_at = excluded.updated_at`
+
+func (s *SQLiteStore) UpsertTransaction(ctx context.Context, transaction *core.ProviderTransaction) error {
+	accountID, err := existingAccountIDForProviderAccount(ctx, s.db, transaction.ProviderItemID, transaction.ProviderAccountID)
+	if err != nil {
+		return err
+	}
+	id, err := core.NewLocalID("tx_")
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err = s.db.ExecContext(ctx, transactionUpsertSQL, transactionUpsertArgs(transaction, id, accountID, now)...)
+	return err
+}
+
+// UpsertTransactions inserts or updates multiple transactions in a single SQL transaction.
+func (s *SQLiteStore) UpsertTransactions(ctx context.Context, transactions []core.ProviderTransaction) error {
+	if len(transactions) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.PrepareContext(ctx, transactionUpsertSQL)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmt.Close() }()
+
+	accountIDs := map[providerAccountKey]string{}
+	now := time.Now().UTC().Format(time.RFC3339)
+	for i := range transactions {
+		transaction := &transactions[i]
+		accountID, err := cachedAccountIDForProviderAccount(ctx, tx, accountIDs, transaction.ProviderItemID, transaction.ProviderAccountID)
+		if err != nil {
+			return err
+		}
+		id, err := core.NewLocalID("tx_")
+		if err != nil {
+			return err
+		}
+		if _, err := stmt.ExecContext(ctx, transactionUpsertArgs(transaction, id, accountID, now)...); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+type providerAccountKey struct {
+	providerItemID    string
+	providerAccountID string
+}
+
+func cachedAccountIDForProviderAccount(ctx context.Context, exec sqlExecer, cache map[providerAccountKey]string, providerItemID, providerAccountID string) (string, error) {
+	key := providerAccountKey{providerItemID: providerItemID, providerAccountID: providerAccountID}
+	if id, ok := cache[key]; ok {
+		return id, nil
+	}
+	id, err := existingAccountIDForProviderAccount(ctx, exec, providerItemID, providerAccountID)
+	if err != nil {
+		return "", err
+	}
+	cache[key] = id
+	return id, nil
+}
+
+func transactionUpsertArgs(transaction *core.ProviderTransaction, id, accountID, now string) []any {
+	categorySource := "none"
+	var categoryName sql.NullString
+	if transaction.ProviderCategory != nil && *transaction.ProviderCategory != "" {
+		categorySource = "provider"
+		categoryName = sql.NullString{String: *transaction.ProviderCategory, Valid: true}
+	}
+	return []any{
 		id, accountID, transaction.ProviderItemID, transaction.ProviderTransactionID, transaction.ProviderAccountID,
 		transaction.Date, ptrNullableString(transaction.AuthorizedDate), transaction.AmountMinorUnits, transaction.Currency,
 		transaction.Name, transaction.MerchantName, categoryName, categorySource, ptrNullableString(transaction.ProviderCategory),
-		ptrNullableString(transaction.ProviderSubcategory), boolInt(transaction.Pending), now, now)
-	return err
+		ptrNullableString(transaction.ProviderSubcategory), boolInt(transaction.Pending), now, now,
+	}
 }
 
 func (s *SQLiteStore) UpsertRecurring(ctx context.Context, recurring *core.ProviderRecurring) error {
 	now := time.Now().UTC().Format(time.RFC3339)
-	id, err := s.localRecurringIDForProviderRecurring(ctx, recurring.ProviderItemID, recurring.ProviderRecurringID)
+	id, err := core.NewLocalID("rec_")
 	if err != nil {
 		return err
 	}
@@ -227,17 +264,6 @@ ORDER BY sr.provider_item_id`)
 	return runs, rows.Err()
 }
 
-func (s *SQLiteStore) localAccountIDForProviderAccount(ctx context.Context, providerItemID, providerAccountID string) (string, error) {
-	id, err := s.queryAccountIDForProviderAccount(ctx, providerItemID, providerAccountID)
-	if err == nil {
-		return id, nil
-	}
-	if err != sql.ErrNoRows {
-		return "", err
-	}
-	return core.NewLocalID("acc_")
-}
-
 func (s *SQLiteStore) existingAccountIDForProviderAccount(ctx context.Context, providerItemID, providerAccountID string) (string, error) {
 	return existingAccountIDForProviderAccount(ctx, s.db, providerItemID, providerAccountID)
 }
@@ -250,10 +276,6 @@ func existingAccountIDForProviderAccount(ctx context.Context, exec sqlExecer, pr
 	return id, err
 }
 
-func (s *SQLiteStore) queryAccountIDForProviderAccount(ctx context.Context, providerItemID, providerAccountID string) (string, error) {
-	return queryAccountIDForProviderAccount(ctx, s.db, providerItemID, providerAccountID)
-}
-
 func queryAccountIDForProviderAccount(ctx context.Context, exec sqlExecer, providerItemID, providerAccountID string) (string, error) {
 	var id string
 	err := exec.QueryRowContext(ctx, `
@@ -263,39 +285,9 @@ WHERE provider_item_id = ? AND provider_account_id = ?`, providerItemID, provide
 	return id, err
 }
 
-func localTransactionIDForProviderTransaction(ctx context.Context, exec sqlExecer, providerItemID, providerTransactionID string) (string, error) {
-	var id string
-	err := exec.QueryRowContext(ctx, `
-SELECT id
-FROM transactions
-WHERE provider_item_id = ? AND provider_transaction_id = ?`, providerItemID, providerTransactionID).Scan(&id)
-	if err == nil {
-		return id, nil
-	}
-	if err != sql.ErrNoRows {
-		return "", err
-	}
-	return core.NewLocalID("tx_")
-}
-
-func (s *SQLiteStore) localRecurringIDForProviderRecurring(ctx context.Context, providerItemID, providerRecurringID string) (string, error) {
-	var id string
-	err := s.db.QueryRowContext(ctx, `
-SELECT id
-FROM recurring
-WHERE provider_item_id = ? AND provider_recurring_id = ?`, providerItemID, providerRecurringID).Scan(&id)
-	if err == nil {
-		return id, nil
-	}
-	if err != sql.ErrNoRows {
-		return "", err
-	}
-	return core.NewLocalID("rec_")
-}
-
 func (s *SQLiteStore) UpsertSecurity(ctx context.Context, security *core.InvestmentSecurity) error {
 	now := time.Now().UTC().Format(time.RFC3339)
-	id, err := s.localSecurityIDForSecurityID(ctx, security.SecurityID)
+	id, err := core.NewLocalID("sec_")
 	if err != nil {
 		return err
 	}
@@ -321,21 +313,9 @@ ON CONFLICT(security_id) DO UPDATE SET
 	return err
 }
 
-func (s *SQLiteStore) localSecurityIDForSecurityID(ctx context.Context, securityID string) (string, error) {
-	var id string
-	err := s.db.QueryRowContext(ctx, `SELECT id FROM securities WHERE security_id = ?`, securityID).Scan(&id)
-	if err == nil {
-		return id, nil
-	}
-	if err != sql.ErrNoRows {
-		return "", err
-	}
-	return core.NewLocalID("sec_")
-}
-
 func (s *SQLiteStore) UpsertHolding(ctx context.Context, providerItemID string, holding *core.InvestmentHolding) error {
 	now := time.Now().UTC().Format(time.RFC3339)
-	id, err := s.localHoldingID(ctx, providerItemID, holding.AccountID, holding.SecurityID)
+	id, err := core.NewLocalID("hld_")
 	if err != nil {
 		return err
 	}
@@ -362,20 +342,6 @@ ON CONFLICT(provider_item_id, provider_account_id, security_id) DO UPDATE SET
 	return err
 }
 
-func (s *SQLiteStore) localHoldingID(ctx context.Context, providerItemID, providerAccountID, securityID string) (string, error) {
-	var id string
-	err := s.db.QueryRowContext(ctx, `
-SELECT id FROM holdings WHERE provider_item_id = ? AND provider_account_id = ? AND security_id = ?`,
-		providerItemID, providerAccountID, securityID).Scan(&id)
-	if err == nil {
-		return id, nil
-	}
-	if err != sql.ErrNoRows {
-		return "", err
-	}
-	return core.NewLocalID("hld_")
-}
-
 func (s *SQLiteStore) ClearHoldings(ctx context.Context, providerItemID string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM holdings WHERE provider_item_id = ?`, providerItemID)
 	return err
@@ -383,7 +349,7 @@ func (s *SQLiteStore) ClearHoldings(ctx context.Context, providerItemID string) 
 
 func (s *SQLiteStore) UpsertLiability(ctx context.Context, providerItemID string, liability *core.Liability) error {
 	now := time.Now().UTC().Format(time.RFC3339)
-	id, err := s.localLiabilityID(ctx, providerItemID, liability.AccountID, liability.Type, liability.Name)
+	id, err := core.NewLocalID("lia_")
 	if err != nil {
 		return err
 	}
@@ -413,20 +379,6 @@ ON CONFLICT(provider_item_id, provider_account_id, type, name) DO UPDATE SET
 		ptrNullableString(liability.LastPaymentDate), liability.LastPaymentAmount,
 		ptrNullableString(liability.NextPaymentDueDate), liability.APR, now, now)
 	return err
-}
-
-func (s *SQLiteStore) localLiabilityID(ctx context.Context, providerItemID, providerAccountID, liabilityType, name string) (string, error) {
-	var id string
-	err := s.db.QueryRowContext(ctx, `
-SELECT id FROM liabilities WHERE provider_item_id = ? AND provider_account_id = ? AND type = ? AND name = ?`,
-		providerItemID, providerAccountID, liabilityType, name).Scan(&id)
-	if err == nil {
-		return id, nil
-	}
-	if err != sql.ErrNoRows {
-		return "", err
-	}
-	return core.NewLocalID("lia_")
 }
 
 func (s *SQLiteStore) ClearLiabilities(ctx context.Context, providerItemID string) error {

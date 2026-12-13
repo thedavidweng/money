@@ -50,6 +50,24 @@ func TestSQLiteStoreSyncSinkUpsertsAccountsTransactionsAndRemovedState(t *testin
 	if !strings.HasPrefix(localAccountID, "acc_") {
 		t.Fatalf("synced account id = %q, want local acc_ id", localAccountID)
 	}
+	if err := db.UpsertAccount(ctx, &core.FinancialAccount{
+		ProviderItemID:           "pi_sync",
+		ProviderAccountID:        "acc_provider",
+		Name:                     "Checking updated",
+		Type:                     "depository",
+		Subtype:                  "checking",
+		CurrentBalanceMinorUnits: 22345,
+		Currency:                 "USD",
+	}); err != nil {
+		t.Fatalf("upsert modified account: %v", err)
+	}
+	var updatedAccountID string
+	if err := db.db.QueryRowContext(ctx, `SELECT id FROM accounts WHERE provider_item_id = ? AND provider_account_id = ?`, "pi_sync", "acc_provider").Scan(&updatedAccountID); err != nil {
+		t.Fatalf("query updated account id: %v", err)
+	}
+	if updatedAccountID != localAccountID {
+		t.Fatalf("updated account id = %q, want preserved id %q", updatedAccountID, localAccountID)
+	}
 	category := "Food"
 	if err := db.UpsertTransaction(ctx, &core.ProviderTransaction{
 		ProviderItemID:        "pi_sync",
@@ -96,6 +114,13 @@ func TestSQLiteStoreSyncSinkUpsertsAccountsTransactionsAndRemovedState(t *testin
 		Currency:              "USD",
 	}); err != nil {
 		t.Fatalf("upsert modified transaction: %v", err)
+	}
+	var updatedTransactionID string
+	if err := db.db.QueryRowContext(ctx, `SELECT id FROM transactions WHERE provider_item_id = ? AND provider_transaction_id = ?`, "pi_sync", "tx_provider").Scan(&updatedTransactionID); err != nil {
+		t.Fatalf("query updated transaction id: %v", err)
+	}
+	if updatedTransactionID != localTransactionID {
+		t.Fatalf("updated transaction id = %q, want preserved id %q", updatedTransactionID, localTransactionID)
 	}
 	active, err := db.SearchTransactions(ctx, "Lunch updated", 10)
 	if err != nil {
@@ -434,6 +459,64 @@ func TestSQLiteStoreBatchUpsertTransactions(t *testing.T) {
 		oldName := fmt.Sprintf("BatchTxn %d", i)
 		if _, ok := resultByName2[oldName]; ok {
 			t.Fatalf("old transaction %q should have been updated, but still present", oldName)
+		}
+	}
+}
+
+func BenchmarkUpsertTransactionsBatch(b *testing.B) {
+	ctx := context.Background()
+	db, err := OpenDemo(ctx)
+	if err != nil {
+		b.Fatalf("open demo: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if err := db.StoreLinkedProviderItem(ctx, &LinkedProviderItem{
+		Institution: LinkedInstitution{ID: "inst_bench_batch", Name: "Bench Bank", Provider: "plaid", ProviderInstitutionID: "ins_bench_batch"},
+		Item: LinkedItem{
+			ID:                     "pi_bench_batch",
+			Provider:               "plaid",
+			InstitutionID:          "inst_bench_batch",
+			ProviderExternalItemID: "item_bench_batch",
+			EncryptedAccessToken:   []byte("token"),
+			Status:                 "active",
+			Products:               []string{"transactions"},
+		},
+	}); err != nil {
+		b.Fatalf("store linked item: %v", err)
+	}
+	if err := db.UpsertAccount(ctx, &core.FinancialAccount{
+		ProviderItemID:           "pi_bench_batch",
+		ProviderAccountID:        "acc_bench_batch",
+		Name:                     "Bench Checking",
+		Type:                     "depository",
+		Subtype:                  "checking",
+		CurrentBalanceMinorUnits: 50000,
+		Currency:                 "USD",
+	}); err != nil {
+		b.Fatalf("upsert account: %v", err)
+	}
+
+	category := "Benchmark"
+	transactions := make([]core.ProviderTransaction, 500)
+	for i := range transactions {
+		transactions[i] = core.ProviderTransaction{
+			ProviderItemID:        "pi_bench_batch",
+			ProviderTransactionID: fmt.Sprintf("tx_bench_batch_%d", i),
+			ProviderAccountID:     "acc_bench_batch",
+			Date:                  "2026-06-01",
+			AmountMinorUnits:      int64(-(i + 1) * 100),
+			Name:                  fmt.Sprintf("Benchmark transaction %d", i),
+			MerchantName:          "Benchmark merchant",
+			ProviderCategory:      &category,
+			Currency:              "USD",
+		}
+	}
+
+	b.ResetTimer()
+	for range b.N {
+		if err := db.UpsertTransactions(ctx, transactions); err != nil {
+			b.Fatalf("batch upsert transactions: %v", err)
 		}
 	}
 }
