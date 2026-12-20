@@ -432,8 +432,8 @@ func mapSnapTradeTransaction(providerItemID, providerAccountID, defaultCurrency 
 	txID := tx.ID
 	if txID == "" {
 		txID = fmt.Sprintf(
-			"%q|%q|%q|%q|%q|%.12g|%.12g|%.12g|%.12g|%.12g",
-			providerAccountID, date, tx.Type, tx.Symbol, name, tx.Amount, tx.Price, tx.Units, tx.Fee, tx.FXRate,
+			"%q|%q|%q|%q|%q|%q|%.12g|%.12g|%.12g|%.12g|%.12g",
+			providerAccountID, date, tx.Type, tx.Symbol, name, currency, tx.Amount, tx.Price, tx.Units, tx.Fee, tx.FXRate,
 		)
 	}
 	return Transaction{
