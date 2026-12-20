@@ -51,6 +51,8 @@ type plaidProvider struct {
 	client plaidClient
 }
 
+var _ HoldingQuerier = plaidProvider{}
+
 func newPlaidProvider(cfg config.ProviderConfig) plaidProvider {
 	return plaidProvider{cfg: cfg}
 }
@@ -205,6 +207,41 @@ func (p plaidProvider) QueryTransactions(ctx context.Context, item *ProviderItem
 	return transactions, nil
 }
 
+func (p plaidProvider) QueryHoldings(ctx context.Context, item ProviderItem) (InvestmentHoldings, error) {
+	client, err := p.plaidClient()
+	if err != nil {
+		return InvestmentHoldings{}, err
+	}
+	accessToken := string(item.EncryptedAccessToken)
+	if accessToken == "" {
+		return InvestmentHoldings{}, fmt.Errorf("plaid access token is required")
+	}
+	response, err := client.GetHoldings(ctx, accessToken)
+	if err != nil {
+		return InvestmentHoldings{}, err
+	}
+	plaidAccounts := response.GetAccounts()
+	accounts := make([]FinancialAccount, 0, len(plaidAccounts))
+	for i := range plaidAccounts {
+		accounts = append(accounts, mapPlaidSDKInvestmentAccount(item.ID, &plaidAccounts[i]))
+	}
+	plaidSecurities := response.GetSecurities()
+	securities := make([]InvestmentSecurity, 0, len(plaidSecurities))
+	for i := range plaidSecurities {
+		securities = append(securities, mapPlaidSDKSecurity(&plaidSecurities[i]))
+	}
+	plaidHoldings := response.GetHoldings()
+	holdings := make([]InvestmentHolding, 0, len(plaidHoldings))
+	for i := range plaidHoldings {
+		holdings = append(holdings, mapPlaidSDKHolding(&plaidHoldings[i]))
+	}
+	return InvestmentHoldings{
+		Accounts:   accounts,
+		Holdings:   holdings,
+		Securities: securities,
+	}, nil
+}
+
 func (p plaidProvider) Sync(ctx context.Context, item *ProviderItem, sink SyncSink) (SyncResult, error) {
 	client, err := p.plaidClient()
 	if err != nil {
@@ -317,6 +354,23 @@ func mapPlaidSDKAccount(providerItemID string, account *plaid.AccountBase) Finan
 	})
 }
 
+func mapPlaidSDKInvestmentAccount(providerItemID string, account *plaid.InvestmentAccount) FinancialAccount {
+	balances := account.GetBalances()
+	return MapPlaidAccount(&PlaidAccount{
+		ProviderItemID:    providerItemID,
+		ProviderAccountID: account.GetAccountId(),
+		Name:              account.GetName(),
+		OfficialName:      account.GetOfficialName(),
+		Mask:              account.GetMask(),
+		Type:              string(account.GetType()),
+		Subtype:           string(account.GetSubtype()),
+		CurrentBalance:    balances.GetCurrent(),
+		AvailableBalance:  plaidNullableFloat(balances.GetAvailableOk()),
+		AvailableCredit:   plaidNullableFloat(balances.GetLimitOk()),
+		Currency:          plaidCurrency(balances.GetIsoCurrencyCode(), balances.GetUnofficialCurrencyCode()),
+	})
+}
+
 func mapPlaidSDKTransaction(providerItemID string, transaction *plaid.Transaction) Transaction {
 	category, subcategory := plaidCategories(transaction.Category)
 	return MapPlaidTransaction(&PlaidTransaction{
@@ -333,6 +387,33 @@ func mapPlaidSDKTransaction(providerItemID string, transaction *plaid.Transactio
 		ProviderCategory:      category,
 		ProviderSubcategory:   subcategory,
 	})
+}
+
+func mapPlaidSDKSecurity(security *plaid.Security) InvestmentSecurity {
+	return InvestmentSecurity{
+		SecurityID:     security.GetSecurityId(),
+		ISIN:           plaidNullableString(security.GetIsinOk()),
+		CUSIP:          plaidNullableString(security.GetCusipOk()),
+		SEDOL:          plaidNullableString(security.GetSedolOk()),
+		Name:           security.GetName(),
+		TickerSymbol:   plaidNullableString(security.GetTickerSymbolOk()),
+		Type:           security.GetType(),
+		ClosePrice:     security.GetClosePrice(),
+		ClosePriceAsOf: plaidNullableString(security.GetClosePriceAsOfOk()),
+		Currency:       plaidCurrency(security.GetIsoCurrencyCode(), security.GetUnofficialCurrencyCode()),
+	}
+}
+
+func mapPlaidSDKHolding(holding *plaid.Holding) InvestmentHolding {
+	return InvestmentHolding{
+		AccountID:        holding.GetAccountId(),
+		SecurityID:       holding.GetSecurityId(),
+		Quantity:         holding.GetQuantity(),
+		InstitutionPrice: holding.GetInstitutionPrice(),
+		InstitutionValue: holding.GetInstitutionValue(),
+		CostBasis:        plaidNullableFloat(holding.GetCostBasisOk()),
+		Currency:         plaidCurrency(holding.GetIsoCurrencyCode(), holding.GetUnofficialCurrencyCode()),
+	}
 }
 
 func plaidNullableFloat(value *float64, ok bool) *float64 {

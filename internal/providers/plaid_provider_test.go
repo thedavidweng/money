@@ -372,6 +372,89 @@ func TestPlaidProviderSyncFlushesEachPageWithBatchUpserts(t *testing.T) {
 	}
 }
 
+func TestPlaidProviderQueryHoldingsMapsAccountsSecuritiesAndHoldings(t *testing.T) {
+	acct := plaid.NewInvestmentAccountWithDefaults()
+	acct.SetAccountId("acc_inv_1")
+	acct.SetName("Brokerage")
+	acct.SetOfficialName("Joint Brokerage")
+	acct.SetMask("8080")
+	acct.SetType(plaid.ACCOUNTTYPE_INVESTMENT)
+	acct.SetSubtype(plaid.ACCOUNTSUBTYPE_BROKERAGE)
+	bal := plaid.NewInvestmentAccountBalanceWithDefaults()
+	bal.SetCurrent(15000.50)
+	bal.SetIsoCurrencyCode("USD")
+	acct.SetBalances(*bal)
+
+	sec := plaid.NewSecurityWithDefaults()
+	sec.SetSecurityId("sec_vti")
+	sec.SetIsin("US9229087690")
+	sec.SetCusip("922908769")
+	sec.SetName("Vanguard Total Stock Market ETF")
+	sec.SetTickerSymbol("VTI")
+	sec.SetType("etf")
+	sec.SetClosePrice(285.50)
+	sec.SetClosePriceAsOf("2026-12-18")
+	sec.SetIsoCurrencyCode("USD")
+
+	hld := plaid.NewHoldingWithDefaults()
+	hld.SetAccountId("acc_inv_1")
+	hld.SetSecurityId("sec_vti")
+	hld.SetQuantity(10.5)
+	hld.SetInstitutionPrice(285.50)
+	hld.SetInstitutionValue(2997.75)
+	hld.SetCostBasis(2500.00)
+	hld.SetIsoCurrencyCode("USD")
+
+	var resp plaid.InvestmentsHoldingsGetResponse
+	resp.SetAccounts([]plaid.InvestmentAccount{*acct})
+	resp.SetSecurities([]plaid.Security{*sec})
+	resp.SetHoldings([]plaid.Holding{*hld})
+
+	client := &fakePlaidLinkTokenClient{holdingsResponse: resp}
+	provider := plaidProvider{client: client}
+
+	got, err := provider.QueryHoldings(context.Background(), ProviderItem{
+		ID:                   "plaid:item_1",
+		EncryptedAccessToken: []byte("access-token"),
+	})
+	if err != nil {
+		t.Fatalf("query holdings: %v", err)
+	}
+	if client.holdingsAccessToken != "access-token" {
+		t.Fatalf("access token = %q", client.holdingsAccessToken)
+	}
+	if len(got.Accounts) != 1 || got.Accounts[0].ProviderAccountID != "acc_inv_1" || got.Accounts[0].ProviderItemID != "plaid:item_1" {
+		t.Fatalf("accounts = %#v", got.Accounts)
+	}
+	if len(got.Securities) != 1 {
+		t.Fatalf("securities = %#v", got.Securities)
+	}
+	gotSec := got.Securities[0]
+	if gotSec.SecurityID != "sec_vti" || gotSec.Name != "Vanguard Total Stock Market ETF" || gotSec.Type != "etf" || gotSec.ClosePrice != 285.50 || gotSec.Currency != "USD" {
+		t.Fatalf("security = %#v", gotSec)
+	}
+	if gotSec.TickerSymbol == nil || *gotSec.TickerSymbol != "VTI" || gotSec.ISIN == nil || *gotSec.ISIN != "US9229087690" || gotSec.CUSIP == nil || *gotSec.CUSIP != "922908769" || gotSec.SEDOL != nil || gotSec.ClosePriceAsOf == nil || *gotSec.ClosePriceAsOf != "2026-12-18" {
+		t.Fatalf("security nullable fields = %#v", gotSec)
+	}
+	if len(got.Holdings) != 1 {
+		t.Fatalf("holdings = %#v", got.Holdings)
+	}
+	gotHld := got.Holdings[0]
+	if gotHld.AccountID != "acc_inv_1" || gotHld.SecurityID != "sec_vti" || gotHld.Quantity != 10.5 || gotHld.InstitutionPrice != 285.50 || gotHld.InstitutionValue != 2997.75 || gotHld.Currency != "USD" {
+		t.Fatalf("holding = %#v", gotHld)
+	}
+	if gotHld.CostBasis == nil || *gotHld.CostBasis != 2500.00 {
+		t.Fatalf("holding cost basis = %#v", gotHld.CostBasis)
+	}
+}
+
+func TestPlaidProviderQueryHoldingsRequiresAccessToken(t *testing.T) {
+	provider := plaidProvider{client: &fakePlaidLinkTokenClient{}}
+	if _, err := provider.QueryHoldings(context.Background(), ProviderItem{ID: "plaid:item_1"}); err == nil {
+		t.Fatal("expected error when access token is missing")
+	}
+}
+
 type fakePlaidLinkTokenClient struct {
 	request              plaid.LinkTokenCreateRequest
 	searchRequest        plaid.InstitutionsSearchRequest
@@ -383,6 +466,9 @@ type fakePlaidLinkTokenClient struct {
 	accounts             []plaid.AccountBase
 	transactionRequests  []plaidTransactionRequest
 	transactionPages     []plaid.TransactionsSyncResponse
+	holdingsAccessToken  string
+	holdingsResponse     plaid.InvestmentsHoldingsGetResponse
+	holdingsErr          error
 	sandboxInstitutionID string
 	sandboxProducts      []plaid.Products
 	sandboxPublicToken   string
@@ -428,7 +514,8 @@ func (c *fakePlaidLinkTokenClient) GetTransactions(ctx context.Context, accessTo
 }
 
 func (c *fakePlaidLinkTokenClient) GetHoldings(ctx context.Context, accessToken string) (plaid.InvestmentsHoldingsGetResponse, error) {
-	return plaid.InvestmentsHoldingsGetResponse{}, nil
+	c.holdingsAccessToken = accessToken
+	return c.holdingsResponse, c.holdingsErr
 }
 
 func (c *fakePlaidLinkTokenClient) GetLiabilities(ctx context.Context, accessToken string) (plaid.LiabilitiesGetResponse, error) {
