@@ -885,3 +885,58 @@ func TestSQLiteStoreApplyRulesSQLMatchingMultipleRules(t *testing.T) {
 		}
 	}
 }
+
+func TestSQLiteStoreApplyRulesLowerPriorityMatchesWhenHigherConditionIsNull(t *testing.T) {
+	ctx := context.Background()
+	db, err := OpenDemo(ctx)
+	if err != nil {
+		t.Fatalf("open demo: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if err := db.StoreLinkedProviderItem(ctx, &LinkedProviderItem{
+		Institution: LinkedInstitution{ID: "inst_null_rule", Name: "Null Rule Bank", Provider: "plaid", ProviderInstitutionID: "ins_null_rule"},
+		Item: LinkedItem{
+			ID: "pi_null_rule", Provider: "plaid", InstitutionID: "inst_null_rule",
+			ProviderExternalItemID: "item_null_rule", EncryptedAccessToken: []byte("tok"),
+			Status: "active", Products: []string{"transactions"},
+		},
+	}); err != nil {
+		t.Fatalf("store linked item: %v", err)
+	}
+	if err := db.UpsertAccount(ctx, &core.FinancialAccount{
+		ProviderItemID: "pi_null_rule", ProviderAccountID: "acc_null_rule",
+		Name: "Checking", Type: "depository", Currency: "USD",
+	}); err != nil {
+		t.Fatalf("upsert account: %v", err)
+	}
+	if err := db.UpsertTransaction(ctx, &core.ProviderTransaction{
+		ProviderItemID: "pi_null_rule", ProviderTransactionID: "tx_null_rule", ProviderAccountID: "acc_null_rule",
+		Date: "2026-05-01", AmountMinorUnits: -100, Name: "TARGET PURCHASE", Currency: "USD",
+	}); err != nil {
+		t.Fatalf("upsert transaction: %v", err)
+	}
+	categories, err := db.ListCategories(ctx)
+	if err != nil || len(categories) == 0 {
+		t.Skip("demo has no categories")
+	}
+	if _, err := db.CreateRule(ctx, &core.Rule{
+		Name: "higher null merchant", ConditionField: "merchant_name", ConditionOp: "contains", ConditionValue: "absent",
+		ActionType: "set_category", ActionValue: categories[0].ID, Priority: 10, Enabled: true,
+	}); err != nil {
+		t.Fatalf("create higher rule: %v", err)
+	}
+	if _, err := db.CreateRule(ctx, &core.Rule{
+		Name: "lower target name", ConditionField: "name", ConditionOp: "contains", ConditionValue: "target",
+		ActionType: "set_category", ActionValue: categories[0].ID, Priority: 1, Enabled: true,
+	}); err != nil {
+		t.Fatalf("create lower rule: %v", err)
+	}
+	result, err := db.ApplyRules(ctx)
+	if err != nil {
+		t.Fatalf("apply rules: %v", err)
+	}
+	if result.TransactionsUpdated != 1 {
+		t.Fatalf("transactions updated = %d, want 1", result.TransactionsUpdated)
+	}
+}

@@ -169,7 +169,7 @@ func compiledRuleMatchWhere(compiled []compiledRule, ruleIdx int) (where string,
 	if ruleIdx > 0 {
 		higher := make([]string, ruleIdx)
 		for i := 0; i < ruleIdx; i++ {
-			higher[i] = "(" + compiled[i].conditionSQL + ")"
+			higher[i] = "COALESCE((" + compiled[i].conditionSQL + "), 0)"
 			args = append(args, compiled[i].conditionValue)
 		}
 		where += " AND NOT (" + strings.Join(higher, " OR ") + ")"
