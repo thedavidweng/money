@@ -63,6 +63,10 @@ func DefaultRegistry() *Registry {
 	return r
 }
 
+func importProvenance(sourceName, batchID string) core.Source {
+	return core.Source{Kind: "import", ImportSourceID: &sourceName, ImportBatchID: &batchID}
+}
+
 // ImportError is a stable error type for import failures.
 type ImportError struct {
 	Code    string

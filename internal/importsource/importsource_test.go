@@ -2,6 +2,7 @@ package importsource
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -35,33 +36,24 @@ func TestNormalizeHeaders(t *testing.T) {
 	}
 }
 
-func TestGetCell(t *testing.T) {
-	colIndex := map[string]int{"date": 0, "amount": 1, "name": 2}
+func TestCellAt(t *testing.T) {
 	row := []string{"2024-01-01", " 100.50 ", "Coffee Shop"}
 
 	tests := []struct {
-		col      string
+		idx      int
 		expected string
 	}{
-		{"date", "2024-01-01"},
-		{"amount", "100.50"},
-		{"name", "Coffee Shop"},
-		{"missing", ""},
+		{0, "2024-01-01"},
+		{1, "100.50"},
+		{2, "Coffee Shop"},
+		{-1, ""},
+		{5, ""},
 	}
 	for _, tt := range tests {
-		t.Run(tt.col, func(t *testing.T) {
-			got := getCell(row, colIndex, tt.col)
-			if got != tt.expected {
-				t.Errorf("got %q, want %q", got, tt.expected)
-			}
-		})
-	}
-
-	// Index out of bounds
-	oobRow := []string{"a"}
-	got := getCell(oobRow, map[string]int{"x": 5}, "x")
-	if got != "" {
-		t.Errorf("out-of-bounds: got %q, want empty", got)
+		got := cellAt(row, tt.idx)
+		if got != tt.expected {
+			t.Errorf("cellAt(%d) = %q, want %q", tt.idx, got, tt.expected)
+		}
 	}
 }
 
@@ -114,6 +106,9 @@ func TestHashCSVRow(t *testing.T) {
 	if len(h1) != 16 {
 		t.Errorf("hash length = %d, want 16", len(h1))
 	}
+	if h1 != "5b1a0329f47c3c40" {
+		t.Errorf("hash = %q, want compatibility hash %q", h1, "5b1a0329f47c3c40")
+	}
 }
 
 // mockImportStore implements ImportStore for testing.
@@ -132,6 +127,85 @@ func (m *mockImportStore) UpsertImportedAccount(ctx context.Context, account *co
 func (m *mockImportStore) UpsertImportedTransaction(ctx context.Context, tx *core.Transaction, sourceRowHash string) (inserted bool, duplicateIDs []string, err error) {
 	m.transactions = append(m.transactions, *tx)
 	return m.inserted, m.dupIDs, nil
+}
+
+type mockBatchImportStore struct {
+	accounts      []core.Account
+	transactions  []core.Transaction
+	batchSizes    []int
+	singularCalls int
+	inserted      bool
+}
+
+func (m *mockBatchImportStore) UpsertImportedAccount(ctx context.Context, account *core.Account) error {
+	m.accounts = append(m.accounts, *account)
+	return nil
+}
+
+func (m *mockBatchImportStore) UpsertImportedTransaction(ctx context.Context, tx *core.Transaction, sourceRowHash string) (inserted bool, duplicateIDs []string, err error) {
+	m.singularCalls++
+	m.transactions = append(m.transactions, *tx)
+	return m.inserted, nil, nil
+}
+
+func (m *mockBatchImportStore) UpsertImportedTransactions(ctx context.Context, txs []core.Transaction, sourceRowHashes []string) (insertedFlags []bool, duplicateIDs [][]string, err error) {
+	m.batchSizes = append(m.batchSizes, len(txs))
+	insertedFlags = make([]bool, len(txs))
+	duplicateIDs = make([][]string, len(txs))
+	for i := range txs {
+		m.transactions = append(m.transactions, txs[i])
+		insertedFlags[i] = m.inserted
+	}
+	return insertedFlags, duplicateIDs, nil
+}
+
+func TestCSVImporter_Import_UsesBatchStoreIn500RowChunks(t *testing.T) {
+	var input strings.Builder
+	input.WriteString("date,amount,name,currency\n")
+	for i := 0; i < 501; i++ {
+		fmt.Fprintf(&input, "2024-01-01,%d.00,Coffee %d,USD\n", i+1, i)
+	}
+	store := &mockBatchImportStore{inserted: true}
+
+	result, err := (&CSVImporter{}).Import(context.Background(), store, "batch1", strings.NewReader(input.String()))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.TransactionsImported != 501 {
+		t.Fatalf("TransactionsImported = %d, want 501", result.TransactionsImported)
+	}
+	if len(store.batchSizes) != 2 || store.batchSizes[0] != 500 || store.batchSizes[1] != 1 {
+		t.Fatalf("batch sizes = %v, want [500 1]", store.batchSizes)
+	}
+	if store.singularCalls != 0 {
+		t.Fatalf("singular calls = %d, want 0", store.singularCalls)
+	}
+}
+
+type countingSingularStore struct {
+	mockImportStore
+	singularCalls int
+}
+
+func (m *countingSingularStore) UpsertImportedTransaction(ctx context.Context, tx *core.Transaction, sourceRowHash string) (inserted bool, duplicateIDs []string, err error) {
+	m.singularCalls++
+	return m.mockImportStore.UpsertImportedTransaction(ctx, tx, sourceRowHash)
+}
+
+func TestCSVImporter_Import_UsesSingularFallbackWithoutBatchStore(t *testing.T) {
+	csv := "date,amount,name,currency\n2024-01-01,1.00,Coffee,USD\n2024-01-02,2.00,Lunch,USD\n"
+	store := &countingSingularStore{mockImportStore: mockImportStore{inserted: true}}
+
+	result, err := (&CSVImporter{}).Import(context.Background(), store, "batch1", strings.NewReader(csv))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.TransactionsImported != 2 {
+		t.Fatalf("TransactionsImported = %d, want 2", result.TransactionsImported)
+	}
+	if store.singularCalls != 2 {
+		t.Fatalf("singular calls = %d, want 2", store.singularCalls)
+	}
 }
 
 func TestCSVImporter_Import_Success(t *testing.T) {

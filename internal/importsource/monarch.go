@@ -2,12 +2,9 @@ package importsource
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
-	"strconv"
 	"time"
 
 	"github.com/thedavidweng/money/internal/core"
@@ -30,19 +27,17 @@ func (m *MonarchImporter) Name() string {
 }
 
 func (m *MonarchImporter) Import(ctx context.Context, store ImportStore, batchID string, r io.Reader) (Result, error) {
-	var payload struct {
-		Accounts     []monarchAccount     `json:"accounts"`
-		Transactions []monarchTransaction `json:"transactions"`
-	}
-	if err := json.NewDecoder(r).Decode(&payload); err != nil {
+	payload, err := parseMonarchPayload(r)
+	if err != nil {
 		return Result{}, ImportError{Code: "INVALID_JSON", Message: err.Error()}
 	}
 
 	result := Result{}
-	accountIDMap := make(map[string]string) // monarch account ID -> local account ID
+	accountIDMap := make(map[string]string, len(payload.accounts))
 	now := time.Now().UTC().Format(time.RFC3339)
+	source := importProvenance("monarch", batchID)
 
-	for _, ma := range payload.Accounts {
+	for _, ma := range payload.accounts {
 		localID, err := core.NewLocalID("acc_")
 		if err != nil {
 			return result, ImportError{Code: "ID_GENERATION_FAILED", Message: err.Error()}
@@ -56,12 +51,8 @@ func (m *MonarchImporter) Import(ctx context.Context, store ImportStore, batchID
 			Subtype:                  ma.Subtype,
 			CurrentBalanceMinorUnits: int64(ma.Balance * 100),
 			Currency:                 ma.Currency,
-			Source: core.Source{
-				Kind:           "import",
-				ImportSourceID: new("monarch"),
-				ImportBatchID:  new(batchID),
-			},
-			UpdatedAt: now,
+			Source:                   source,
+			UpdatedAt:                now,
 		}
 		if err := store.UpsertImportedAccount(ctx, &acc); err != nil {
 			return result, ImportError{Code: "ACCOUNT_WRITE_FAILED", Message: err.Error()}
@@ -69,14 +60,36 @@ func (m *MonarchImporter) Import(ctx context.Context, store ImportStore, batchID
 		result.AccountsImported++
 	}
 
-	for i := range payload.Transactions {
-		mt := &payload.Transactions[i]
+	txs := make([]core.Transaction, 0, importStoreBatchSize)
+	rowHashes := make([]string, 0, importStoreBatchSize)
+	flush := func() error {
+		if len(txs) == 0 {
+			return nil
+		}
+		inserted, possibleDuplicates, err := upsertImportedTransactions(ctx, store, txs, rowHashes)
+		if err != nil {
+			return ImportError{Code: "TRANSACTION_WRITE_FAILED", Message: err.Error()}
+		}
+		for i, wasInserted := range inserted {
+			if wasInserted {
+				result.TransactionsImported++
+			} else {
+				result.DuplicatesSkipped++
+			}
+			result.PossibleDuplicates = append(result.PossibleDuplicates, possibleDuplicates[i]...)
+		}
+		txs = txs[:0]
+		rowHashes = rowHashes[:0]
+		return nil
+	}
+
+	for i := range payload.transactions {
+		mt := &payload.transactions[i]
 		accountID, ok := accountIDMap[mt.AccountID]
 		if !ok {
 			return result, ImportError{Code: "UNKNOWN_ACCOUNT", Message: fmt.Sprintf("transaction references unknown account %q", mt.AccountID)}
 		}
 
-		rowHash := hashMonarchRow(mt)
 		txID, err := core.NewLocalID("tx_")
 		if err != nil {
 			return result, ImportError{Code: "ID_GENERATION_FAILED", Message: err.Error()}
@@ -85,33 +98,28 @@ func (m *MonarchImporter) Import(ctx context.Context, store ImportStore, batchID
 			ID:               txID,
 			AccountID:        accountID,
 			Date:             mt.Date,
-			AmountMinorUnits: int64(mt.Amount * 100),
+			AmountMinorUnits: mt.AmountMinor,
 			Currency:         mt.Currency,
 			Name:             mt.Name,
 			MerchantName:     mt.MerchantName,
 			Pending:          mt.Pending,
 			CategorySource:   "import",
-			Source: core.Source{
-				Kind:           "import",
-				ImportSourceID: new("monarch"),
-				ImportBatchID:  new(batchID),
-			},
-			LastChangedAt: now,
+			Source:           source,
+			LastChangedAt:    now,
 		}
 		if mt.Category != "" {
 			tx.CategoryName = &mt.Category
 		}
-
-		inserted, possibleDups, err := store.UpsertImportedTransaction(ctx, &tx, rowHash)
-		if err != nil {
-			return result, ImportError{Code: "TRANSACTION_WRITE_FAILED", Message: err.Error()}
+		txs = append(txs, tx)
+		rowHashes = append(rowHashes, mt.RowHash)
+		if len(txs) == importStoreBatchSize {
+			if err := flush(); err != nil {
+				return result, err
+			}
 		}
-		if inserted {
-			result.TransactionsImported++
-		} else {
-			result.DuplicatesSkipped++
-		}
-		result.PossibleDuplicates = append(result.PossibleDuplicates, possibleDups...)
+	}
+	if err := flush(); err != nil {
+		return result, err
 	}
 
 	return result, nil
@@ -138,6 +146,128 @@ type monarchTransaction struct {
 	Pending      bool    `json:"pending"`
 }
 
+type monarchParsedTransaction struct {
+	AccountID    string
+	Date         string
+	AmountMinor  int64
+	Currency     string
+	Name         string
+	MerchantName string
+	Category     string
+	Pending      bool
+	RowHash      string
+}
+
+type monarchParsedPayload struct {
+	accounts     []monarchAccount
+	transactions []monarchParsedTransaction
+}
+
+func parseMonarchPayload(r io.Reader) (monarchParsedPayload, error) {
+	decoder := json.NewDecoder(r)
+	token, err := decoder.Token()
+	if err != nil {
+		return monarchParsedPayload{}, err
+	}
+	if token == nil {
+		return monarchParsedPayload{}, nil
+	}
+	delim, ok := token.(json.Delim)
+	if !ok || delim != '{' {
+		return monarchParsedPayload{}, fmt.Errorf("expected Monarch export object")
+	}
+
+	var payload monarchParsedPayload
+	hasher := newRowHasher()
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return monarchParsedPayload{}, err
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return monarchParsedPayload{}, fmt.Errorf("expected Monarch export key")
+		}
+		switch key {
+		case "accounts":
+			payload.accounts = nil
+			if err := decodeMonarchAccounts(decoder, &payload.accounts); err != nil {
+				return monarchParsedPayload{}, err
+			}
+		case "transactions":
+			payload.transactions = nil
+			if err := decodeMonarchTransactions(decoder, &payload.transactions, &hasher); err != nil {
+				return monarchParsedPayload{}, err
+			}
+		default:
+			var ignored json.RawMessage
+			if err := decoder.Decode(&ignored); err != nil {
+				return monarchParsedPayload{}, err
+			}
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return monarchParsedPayload{}, err
+	}
+	return payload, nil
+}
+
+func decodeMonarchAccounts(decoder *json.Decoder, accounts *[]monarchAccount) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	if token == nil {
+		return nil
+	}
+	delim, ok := token.(json.Delim)
+	if !ok || delim != '[' {
+		return fmt.Errorf("expected Monarch accounts array")
+	}
+	for decoder.More() {
+		var account monarchAccount
+		if err := decoder.Decode(&account); err != nil {
+			return err
+		}
+		*accounts = append(*accounts, account)
+	}
+	_, err = decoder.Token()
+	return err
+}
+
+func decodeMonarchTransactions(decoder *json.Decoder, transactions *[]monarchParsedTransaction, hasher *rowHasher) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	if token == nil {
+		return nil
+	}
+	delim, ok := token.(json.Delim)
+	if !ok || delim != '[' {
+		return fmt.Errorf("expected Monarch transactions array")
+	}
+	for decoder.More() {
+		var row monarchTransaction
+		if err := decoder.Decode(&row); err != nil {
+			return err
+		}
+		*transactions = append(*transactions, monarchParsedTransaction{
+			AccountID:    row.AccountID,
+			Date:         row.Date,
+			AmountMinor:  int64(row.Amount * 100),
+			Currency:     row.Currency,
+			Name:         row.Name,
+			MerchantName: row.MerchantName,
+			Category:     row.Category,
+			Pending:      row.Pending,
+			RowHash:      hasher.monarchRow(&row),
+		})
+	}
+	_, err = decoder.Token()
+	return err
+}
+
 func mapMonarchType(monarchType string) string {
 	switch monarchType {
 	case "CHECKING", "SAVINGS":
@@ -155,22 +285,4 @@ func mapMonarchType(monarchType string) string {
 	default:
 		return "other_asset"
 	}
-}
-
-func hashMonarchRow(mt *monarchTransaction) string {
-	h := sha256.New()
-	_, _ = io.WriteString(h, mt.ID)
-	_, _ = io.WriteString(h, "|")
-	_, _ = io.WriteString(h, mt.AccountID)
-	_, _ = io.WriteString(h, "|")
-	_, _ = io.WriteString(h, mt.Date)
-	_, _ = io.WriteString(h, "|")
-	_, _ = io.WriteString(h, strconv.FormatInt(int64(mt.Amount*100), 10))
-	_, _ = io.WriteString(h, "|")
-	_, _ = io.WriteString(h, mt.Currency)
-	_, _ = io.WriteString(h, "|")
-	_, _ = io.WriteString(h, mt.Name)
-	_, _ = io.WriteString(h, "|")
-	_, _ = io.WriteString(h, strconv.FormatBool(mt.Pending))
-	return hex.EncodeToString(h.Sum(nil))
 }
