@@ -360,7 +360,7 @@ func expandHome(path string) string {
 
 func isSecretField(name string) bool {
 	switch name {
-	case "secret", "client_secret", "api_key", "partner_secret", "encryption_key":
+	case "secret", "client_secret", "user_secret", "consumer_key", "api_key", "partner_secret", "encryption_key":
 		return true
 	default:
 		return false

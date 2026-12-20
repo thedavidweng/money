@@ -188,7 +188,7 @@ func runDiagnostics(configPath, profile string) []Diagnostic {
 	diags = append(diags, appendLinksDiagnostics(items, itemsErr)...)
 	diags = append(diags, appendSyncDiagnostics(ctx, opened, items, itemsErr)...)
 
-	for _, name := range []string{"plaid", "bridge"} {
+	for _, name := range []string{"plaid", "bridge", "snaptrade"} {
 		pc, ok := cfg.Providers[name]
 		if !ok || len(pc.Fields) == 0 {
 			var helpURL string

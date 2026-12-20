@@ -18,6 +18,7 @@ import (
 	"github.com/thedavidweng/money/internal/contracts"
 	"github.com/thedavidweng/money/internal/linking"
 	"github.com/thedavidweng/money/internal/providers"
+	"github.com/thedavidweng/money/internal/store"
 )
 
 func newLinkCommand(ctx context.Context, state *runtimeState, stdout io.Writer) *cobra.Command {
@@ -111,7 +112,7 @@ func newLinkCommand(ctx context.Context, state *runtimeState, stdout io.Writer) 
 	}
 	cmd.Flags().StringVar(&providerName, "provider", "plaid", "provider to use")
 	_ = cmd.RegisterFlagCompletionFunc("provider", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		return []string{"plaid", "bridge"}, cobra.ShellCompDirectiveNoFileComp
+		return []string{"plaid", "bridge", "snaptrade"}, cobra.ShellCompDirectiveNoFileComp
 	})
 	cmd.Flags().StringVar(&institutionID, "institution-id", "", "provider institution id from search results")
 	cmd.Flags().BoolVar(&noOpen, "no-open", false, "print the Link URL without opening a browser")
@@ -123,7 +124,7 @@ func newLinkCommand(ctx context.Context, state *runtimeState, stdout io.Writer) 
 
 func newProviderLinkCommand(ctx context.Context, state *runtimeState, providerName string, stdout io.Writer) *cobra.Command {
 	providerCmd := &cobra.Command{Use: providerName}
-	var noOpen bool
+	var noOpen, importExisting bool
 	var additionalConsentedProducts, requiredIfSupportedProducts, optionalProducts string
 	linkCmd := &cobra.Command{
 		Use:   "link",
@@ -175,6 +176,8 @@ func newProviderLinkCommand(ctx context.Context, state *runtimeState, providerNa
 				}, stdout)
 			case "bridge":
 				return runBridgeLinkFlow(ctx, state, provider, cfg.Providers["bridge"].Fields["callback_url"], noOpen, stdout)
+			case "snaptrade":
+				return runSnapTradeLinkFlow(ctx, state, provider, cfg.Providers["snaptrade"].Fields["redirect_uri"], noOpen, importExisting, stdout)
 			default:
 				return &cliError{
 					command:   "providers." + providerName + ".link",
@@ -192,6 +195,9 @@ func newProviderLinkCommand(ctx context.Context, state *runtimeState, providerNa
 		linkCmd.Flags().StringVar(&additionalConsentedProducts, "additional-consented-products", "", "comma-separated Plaid products to collect consent for without initializing")
 		linkCmd.Flags().StringVar(&requiredIfSupportedProducts, "required-if-supported-products", "", "comma-separated Plaid products required when the institution supports them")
 		linkCmd.Flags().StringVar(&optionalProducts, "optional-products", "", "comma-separated optional Plaid products")
+	}
+	if providerName == "snaptrade" {
+		linkCmd.Flags().BoolVar(&importExisting, "import", false, "import already-connected SnapTrade brokerage authorizations without opening the Connection Portal")
 	}
 	providerCmd.AddCommand(linkCmd)
 	return providerCmd
@@ -459,6 +465,91 @@ func runBridgeLinkFlow(ctx context.Context, state *runtimeState, provider provid
 		return fmt.Errorf("bridge connect session did not return a URL")
 	}
 	_, _ = fmt.Fprintf(stdout, "Bridge Connect URL: %s\n", session.URL)
+	if !noOpen {
+		if state.stdin == nil {
+			return fmt.Errorf("stdin is required before opening a browser")
+		}
+		_, _ = fmt.Fprintln(stdout, "Press Enter to open the browser.")
+		if _, err := bufio.NewReader(state.stdin).ReadString('\n'); err != nil {
+			return err
+		}
+		if err := openBrowser(session.URL); err != nil {
+			return err
+		}
+	}
+	pollCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	result, err := linking.CompleteProviderLink(pollCtx, activeStore, provider, &session, &providers.LinkCallback{State: session.State})
+	if err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(stdout, "Linked %s Provider Item %s.\n", result.Provider, result.ProviderItemID)
+	_, _ = fmt.Fprintln(stdout, "No sync was run. Run `money sync` after linking.")
+	return nil
+}
+
+func runSnapTradeLinkFlow(ctx context.Context, state *runtimeState, provider providers.Provider, redirectURI string, noOpen, importExisting bool, stdout io.Writer) error {
+	activeStore, err := requireStore(state)
+	if err != nil {
+		return err
+	}
+	if importExisting {
+		lister, ok := provider.(providers.ExistingItemLister)
+		if !ok {
+			return fmt.Errorf("snaptrade provider does not support importing existing connections")
+		}
+		items, err := lister.ListExistingItems(ctx)
+		if err != nil {
+			return err
+		}
+		if len(items) == 0 {
+			_, _ = fmt.Fprintln(stdout, "No active SnapTrade brokerage authorizations found.")
+			return nil
+		}
+		for i := range items {
+			linked := &items[i]
+			if err := activeStore.StoreLinkedProviderItem(ctx, &store.LinkedProviderItem{
+				Institution: store.LinkedInstitution{
+					ID:                    linked.Institution.ID,
+					Name:                  linked.Institution.Name,
+					Provider:              linked.Institution.Provider,
+					ProviderInstitutionID: linked.Institution.ProviderInstitutionID,
+				},
+				Item: store.LinkedItem{
+					ID:                     linked.ProviderItem.ID,
+					Provider:               linked.ProviderItem.Provider,
+					InstitutionID:          linked.ProviderItem.InstitutionID,
+					ProviderExternalItemID: linked.ProviderItem.ProviderExternalItemID,
+					EncryptedAccessToken:   linked.ProviderItem.EncryptedAccessToken,
+					Status:                 linked.ProviderItem.Status,
+					TransactionCursor:      linked.ProviderItem.TransactionCursor,
+					ExternalUserID:         linked.ProviderItem.ExternalUserID,
+					Products:               linked.ProviderItem.Products,
+				},
+			}); err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintf(stdout, "Linked %s Provider Item %s (%s).\n", linked.ProviderItem.Provider, linked.ProviderItem.ID, linked.Institution.Name)
+		}
+		_, _ = fmt.Fprintln(stdout, "No sync was run. Run `money sync` after linking.")
+		return nil
+	}
+
+	linkState, err := linking.NewLinkState()
+	if err != nil {
+		return err
+	}
+	session, err := provider.CreateLinkSession(ctx, &providers.LinkRequest{
+		RedirectURI: redirectURI,
+		State:       linkState,
+	})
+	if err != nil {
+		return err
+	}
+	if session.URL == "" {
+		return fmt.Errorf("snaptrade connection portal did not return a URL")
+	}
+	_, _ = fmt.Fprintf(stdout, "SnapTrade Connection Portal URL: %s\n", session.URL)
 	if !noOpen {
 		if state.stdin == nil {
 			return fmt.Errorf("stdin is required before opening a browser")
