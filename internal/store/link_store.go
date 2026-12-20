@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"time"
 
@@ -105,18 +104,8 @@ ORDER BY provider, id`
 
 	var items []LinkedItem
 	for rows.Next() {
-		var item LinkedItem
-		var externalUserID, cursor sql.NullString
-		var productsJSON string
-		if err := rows.Scan(
-			&item.ID, &item.Provider, &item.InstitutionID, &item.ProviderExternalItemID, &item.Alias,
-			&item.EncryptedAccessToken, &externalUserID, &item.Status, &productsJSON, &cursor,
-		); err != nil {
-			return nil, err
-		}
-		item.ExternalUserID = externalUserID.String
-		item.TransactionCursor = cursor.String
-		if err := json.Unmarshal([]byte(productsJSON), &item.Products); err != nil {
+		item, err := scanLinkedItemRow(rows)
+		if err != nil {
 			return nil, err
 		}
 		items = append(items, item)
@@ -125,26 +114,11 @@ ORDER BY provider, id`
 }
 
 func (s *SQLiteStore) GetProviderItem(ctx context.Context, id string) (LinkedItem, error) {
-	var item LinkedItem
-	var externalUserID, cursor sql.NullString
-	var productsJSON string
-	err := s.db.QueryRowContext(ctx, `
+	return scanLinkedItemRow(s.db.QueryRowContext(ctx, `
 SELECT id, provider, institution_id, provider_external_item_id, COALESCE(alias, ''),
        encrypted_access_token, external_user_id, status, products_json, transaction_cursor
 FROM provider_items
-WHERE id = ?`, id).Scan(
-		&item.ID, &item.Provider, &item.InstitutionID, &item.ProviderExternalItemID, &item.Alias,
-		&item.EncryptedAccessToken, &externalUserID, &item.Status, &productsJSON, &cursor,
-	)
-	if err != nil {
-		return LinkedItem{}, err
-	}
-	item.ExternalUserID = externalUserID.String
-	item.TransactionCursor = cursor.String
-	if err := json.Unmarshal([]byte(productsJSON), &item.Products); err != nil {
-		return LinkedItem{}, err
-	}
-	return item, nil
+WHERE id = ?`, id))
 }
 
 func (s *SQLiteStore) UpsertInstitution(ctx context.Context, institution core.Institution) error {

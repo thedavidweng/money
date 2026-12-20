@@ -27,25 +27,10 @@ ORDER BY a.hidden ASC, a.type ASC, a.name ASC, a.id ASC`)
 
 	accounts := []core.Account{}
 	for rows.Next() {
-		var account core.Account
-		var availableBalance, availableCredit sql.NullInt64
-		var provider, providerItemID, providerExternalItemID, providerAccountID sql.NullString
-		var importSourceID, importBatchID sql.NullString
-		if err := rows.Scan(
-			&account.ID, &account.Name, &account.OfficialName, &account.Alias, &account.Mask,
-			&account.InstitutionID, &account.Type, &account.Subtype,
-			&account.CurrentBalanceMinorUnits, &availableBalance, &availableCredit,
-			&account.Currency, &account.Source.Kind, &provider, &providerItemID,
-			&providerExternalItemID, &providerAccountID,
-			&importSourceID, &importBatchID, &account.Hidden, &account.UpdatedAt,
-		); err != nil {
+		account, err := scanAccountRow(rows)
+		if err != nil {
 			return nil, err
 		}
-		account.DisplayName = displayName(&account)
-		account.CurrentBalance = core.FormatMinorUnits(account.CurrentBalanceMinorUnits, account.Currency)
-		account.AvailableBalanceMinorUnits, account.AvailableBalance = nullableMoney(availableBalance, account.Currency)
-		account.AvailableCreditMinorUnits, account.AvailableCredit = nullableMoney(availableCredit, account.Currency)
-		account.Source = source(account.Source.Kind, provider, providerItemID, providerExternalItemID, nullableString(account.InstitutionID), providerAccountID, sql.NullString{}, importSourceID, importBatchID)
 		accounts = append(accounts, account)
 	}
 	return accounts, rows.Err()

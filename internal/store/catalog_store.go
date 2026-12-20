@@ -122,16 +122,10 @@ ORDER BY r.next_date ASC, r.merchant_name ASC, r.id ASC`)
 	defer func() { _ = rows.Close() }()
 	recurringItems := []core.Recurring{}
 	for rows.Next() {
-		var item core.Recurring
-		var nextDate sql.NullString
-		var provider, providerItemID, providerExternalItemID, institutionID, providerAccountID sql.NullString
-		var kind string
-		if err := rows.Scan(&item.ID, &item.AccountID, &item.MerchantName, &item.AverageAmountMinorUnits, &item.Currency, &item.Frequency, &nextDate, &kind, &provider, &providerItemID, &providerExternalItemID, &institutionID, &providerAccountID, &item.UpdatedAt); err != nil {
+		item, err := scanRecurringRow(rows)
+		if err != nil {
 			return nil, err
 		}
-		item.AverageAmount = core.FormatMinorUnits(item.AverageAmountMinorUnits, item.Currency)
-		item.NextDate = stringPtr(nextDate)
-		item.Source = source(kind, provider, providerItemID, providerExternalItemID, institutionID, providerAccountID, sql.NullString{}, sql.NullString{}, sql.NullString{})
 		recurringItems = append(recurringItems, item)
 	}
 	return recurringItems, rows.Err()
@@ -172,21 +166,10 @@ ORDER BY name ASC, id ASC`)
 	defer func() { _ = rows.Close() }()
 	items := []core.InvestmentSecurity{}
 	for rows.Next() {
-		var sec core.InvestmentSecurity
-		var isin, cusip, sedol, ticker, typ, closePriceAsOf sql.NullString
-		if err := rows.Scan(&sec.ID, &sec.SecurityID, &isin, &cusip, &sedol, &sec.Name, &ticker, &typ, &sec.ClosePrice, &closePriceAsOf, &sec.Currency, &sec.UpdatedAt); err != nil {
+		sec, err := scanSecurityRow(rows)
+		if err != nil {
 			return nil, err
 		}
-		sec.ISIN = stringPtr(isin)
-		sec.CUSIP = stringPtr(cusip)
-		sec.SEDOL = stringPtr(sedol)
-		if ticker.Valid && ticker.String != "" {
-			sec.TickerSymbol = &ticker.String
-		}
-		if typ.Valid && typ.String != "" {
-			sec.Type = typ.String
-		}
-		sec.ClosePriceAsOf = stringPtr(closePriceAsOf)
 		items = append(items, sec)
 	}
 	return items, rows.Err()
@@ -204,25 +187,11 @@ ORDER BY current_balance DESC, name ASC, id ASC`)
 	defer func() { _ = rows.Close() }()
 	items := []core.Liability{}
 	for rows.Next() {
-		var l core.Liability
-		var originalBalance, lastPaymentAmount, apr sql.NullFloat64
-		var lastPaymentDate, nextPaymentDueDate sql.NullString
-		if err := rows.Scan(&l.ID, &l.AccountID, &l.Type, &l.CurrentBalance, &originalBalance, &l.Currency, &l.Name,
-			&lastPaymentDate, &lastPaymentAmount, &nextPaymentDueDate, &apr, &l.UpdatedAt); err != nil {
+		liability, err := scanLiabilityRow(rows)
+		if err != nil {
 			return nil, err
 		}
-		if originalBalance.Valid {
-			l.OriginalBalance = &originalBalance.Float64
-		}
-		if lastPaymentAmount.Valid {
-			l.LastPaymentAmount = &lastPaymentAmount.Float64
-		}
-		if apr.Valid {
-			l.APR = &apr.Float64
-		}
-		l.LastPaymentDate = stringPtr(lastPaymentDate)
-		l.NextPaymentDueDate = stringPtr(nextPaymentDueDate)
-		items = append(items, l)
+		items = append(items, liability)
 	}
 	return items, rows.Err()
 }

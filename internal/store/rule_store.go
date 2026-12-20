@@ -81,76 +81,28 @@ func (s *SQLiteStore) ApplyRules(ctx context.Context) (core.ApplyRulesResult, er
 	if err != nil {
 		return core.ApplyRulesResult{}, err
 	}
-	if len(rules) == 0 {
+	compiled := compileRules(rules)
+	if len(compiled) == 0 {
 		return core.ApplyRulesResult{}, nil
 	}
 
-	var caseArgs []any
-	var whereArgs []any
-	var conditions []string
-	var caseClauses []string
-	allowedFields := map[string]string{
-		"merchant_name": "t.merchant_name",
-		"name":          "t.name",
-	}
-	for i := range rules {
-		rule := &rules[i]
-		col, ok := allowedFields[rule.ConditionField]
-		if !ok {
-			continue
-		}
-		var cond string
-		var val string
-		switch rule.ConditionOp {
-		case "contains":
-			val = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(rule.ConditionValue)
-			cond = fmt.Sprintf("LOWER(%s) LIKE '%%' || LOWER(?) || '%%' ESCAPE '\\'", col)
-		case "equals":
-			val = rule.ConditionValue
-			cond = fmt.Sprintf("LOWER(%s) = LOWER(?)", col)
-		default:
-			continue
-		}
-		caseArgs = append(caseArgs, val)
-		whereArgs = append(whereArgs, val)
-		conditions = append(conditions, "("+cond+")")
-		caseClauses = append(caseClauses, fmt.Sprintf("WHEN %s THEN %d", cond, i))
-	}
-
-	if len(conditions) == 0 {
-		return core.ApplyRulesResult{}, nil
-	}
-
-	query := fmt.Sprintf(`
-SELECT t.id, %s AS rule_idx
-FROM transactions t
-WHERE t.removed = 0 AND (%s)
-`, "CASE "+strings.Join(caseClauses, " ")+" END", strings.Join(conditions, " OR "))
-
-	rows, err := s.db.QueryContext(ctx, query, append(caseArgs, whereArgs...)...)
-	if err != nil {
-		return core.ApplyRulesResult{}, err
-	}
-	matchesByRule := make(map[int][]string)
-	updated := 0
-	for rows.Next() {
-		var txID string
-		var ruleIdx int
-		if err := rows.Scan(&txID, &ruleIdx); err != nil {
-			_ = rows.Close()
+	matchCounts := make([]int, len(compiled))
+	pendingCounts := make([]int, len(compiled))
+	matched := 0
+	for i := range compiled {
+		whereSQL, whereArgs := compiledRuleMatchWhere(compiled, i)
+		noChangeSQL, noChangeArgs, actionKnown := compiledRuleNoChange(&compiled[i].rule)
+		countArgs := append(append([]any{}, noChangeArgs...), whereArgs...)
+		query := `SELECT count(*), COALESCE(sum(CASE WHEN NOT (` + noChangeSQL + `) THEN 1 ELSE 0 END), 0) FROM transactions t WHERE ` + whereSQL
+		if err := s.db.QueryRowContext(ctx, query, countArgs...).Scan(&matchCounts[i], &pendingCounts[i]); err != nil {
 			return core.ApplyRulesResult{}, err
 		}
-		matchesByRule[ruleIdx] = append(matchesByRule[ruleIdx], txID)
-		updated++
+		if matchCounts[i] > 0 && !actionKnown {
+			return core.ApplyRulesResult{}, fmt.Errorf("unknown rule action type: %s", compiled[i].rule.ActionType)
+		}
+		matched += matchCounts[i]
 	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return core.ApplyRulesResult{}, err
-	}
-	if err := rows.Close(); err != nil {
-		return core.ApplyRulesResult{}, err
-	}
-	if updated == 0 {
+	if matched == 0 {
 		return core.ApplyRulesResult{}, nil
 	}
 
@@ -159,49 +111,124 @@ WHERE t.removed = 0 AND (%s)
 		return core.ApplyRulesResult{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-
-	for ruleIdx := range rules {
-		txIDs := matchesByRule[ruleIdx]
-		if len(txIDs) == 0 {
+	for ruleIdx := range compiled {
+		if matchCounts[ruleIdx] == 0 {
 			continue
 		}
-		if err := applyRuleActionTx(ctx, tx, txIDs, &rules[ruleIdx]); err != nil {
+		if pendingCounts[ruleIdx] == 0 {
+			continue
+		}
+		if err := applyRuleActionTx(ctx, tx, compiled, ruleIdx, matchCounts[ruleIdx]); err != nil {
 			return core.ApplyRulesResult{}, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return core.ApplyRulesResult{}, err
 	}
-	return core.ApplyRulesResult{TransactionsUpdated: updated}, nil
+	return core.ApplyRulesResult{TransactionsUpdated: matched}, nil
 }
 
-func applyRuleActionTx(ctx context.Context, tx *sql.Tx, txIDs []string, rule *core.Rule) error {
-	var updateSQL string
-	args := []any{}
+type compiledRule struct {
+	rule           core.Rule
+	conditionSQL   string
+	conditionValue string
+}
+
+func compileRules(rules []core.Rule) []compiledRule {
+	allowedFields := map[string]string{
+		"merchant_name": "t.merchant_name",
+		"name":          "t.name",
+	}
+	compiled := make([]compiledRule, 0, len(rules))
+	for i := range rules {
+		rule := rules[i]
+		col, ok := allowedFields[rule.ConditionField]
+		if !ok {
+			continue
+		}
+		var condition string
+		value := rule.ConditionValue
+		switch rule.ConditionOp {
+		case "contains":
+			value = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(rule.ConditionValue)
+			condition = fmt.Sprintf("LOWER(%s) LIKE '%%' || LOWER(?) || '%%' ESCAPE '\\'", col)
+		case "equals":
+			condition = fmt.Sprintf("LOWER(%s) = LOWER(?)", col)
+		default:
+			continue
+		}
+		compiled = append(compiled, compiledRule{rule: rule, conditionSQL: condition, conditionValue: value})
+	}
+	return compiled
+}
+
+func compiledRuleMatchWhere(compiled []compiledRule, ruleIdx int) (where string, args []any) {
+	rule := compiled[ruleIdx]
+	args = []any{rule.conditionValue}
+	where = "t.removed = 0 AND (" + rule.conditionSQL + ")"
+	if ruleIdx > 0 {
+		higher := make([]string, ruleIdx)
+		for i := 0; i < ruleIdx; i++ {
+			higher[i] = "COALESCE((" + compiled[i].conditionSQL + "), 0)"
+			args = append(args, compiled[i].conditionValue)
+		}
+		where += " AND NOT (" + strings.Join(higher, " OR ") + ")"
+	}
+	return where, args
+}
+
+func compiledRuleNoChange(rule *core.Rule) (condition string, args []any, known bool) {
 	switch rule.ActionType {
 	case "set_category":
-		var categoryName string
-		_ = tx.QueryRowContext(ctx, `SELECT name FROM categories WHERE id = ?`, rule.ActionValue).Scan(&categoryName)
-		updateSQL = `UPDATE transactions SET category_id = ?, category_name = NULLIF(?, ''), category_source = 'local' WHERE id IN (%s)`
-		args = append(args, rule.ActionValue, categoryName)
+		return `(category_id IS ? AND category_name IS NULLIF((SELECT name FROM categories WHERE id = ?), '') AND category_source = 'local')`, []any{rule.ActionValue, rule.ActionValue}, true
 	case "set_note":
-		updateSQL = `UPDATE transactions SET note = ? WHERE id IN (%s)`
-		args = append(args, rule.ActionValue)
+		return `note IS ?`, []any{rule.ActionValue}, true
+	default:
+		return `0`, nil, false
+	}
+}
+
+func applyRuleActionTx(ctx context.Context, tx *sql.Tx, compiled []compiledRule, ruleIdx, matchCount int) error {
+	rule := &compiled[ruleIdx].rule
+	var setSQL string
+	var noChangeSQL string
+	var setArgs, noChangeArgs []any
+	switch rule.ActionType {
+	case "set_category":
+		setSQL = `category_id = ?, category_name = NULLIF((SELECT name FROM categories WHERE id = ?), ''), category_source = 'local'`
+		noChangeSQL = ` AND (category_id IS NOT ? OR category_name IS NOT NULLIF((SELECT name FROM categories WHERE id = ?), '') OR category_source != 'local')`
+		setArgs = []any{rule.ActionValue, rule.ActionValue}
+		noChangeArgs = []any{rule.ActionValue, rule.ActionValue}
+	case "set_note":
+		setSQL = `note = ?`
+		noChangeSQL = ` AND note IS NOT ?`
+		setArgs = []any{rule.ActionValue}
+		noChangeArgs = []any{rule.ActionValue}
 	default:
 		return fmt.Errorf("unknown rule action type: %s", rule.ActionType)
 	}
-	for start := 0; start < len(txIDs); start += 500 {
-		end := min(start+500, len(txIDs))
-		chunk := txIDs[start:end]
-		chunkArgs := append([]any{}, args...)
-		placeholders := make([]string, len(chunk))
-		for i, txID := range chunk {
-			placeholders[i] = "?"
-			chunkArgs = append(chunkArgs, txID)
-		}
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf(updateSQL, strings.Join(placeholders, ",")), chunkArgs...); err != nil {
+
+	whereSQL, whereArgs := compiledRuleMatchWhere(compiled, ruleIdx)
+	const chunkSize = 1000
+	lastRowID := int64(0)
+	for remaining := matchCount; remaining > 0; remaining -= chunkSize {
+		limit := min(chunkSize, remaining)
+		selectSQL := `SELECT rowid FROM transactions t WHERE ` + whereSQL + ` AND t.rowid > ? ORDER BY t.rowid LIMIT ?`
+		selectArgs := append(append([]any{}, whereArgs...), lastRowID, limit)
+		var maxRowID int64
+		if err := tx.QueryRowContext(ctx, `SELECT max(rowid) FROM (`+selectSQL+`)`, selectArgs...).Scan(&maxRowID); err != nil {
 			return err
 		}
+		updateArgs := append(append([]any{}, setArgs...), whereArgs...)
+		updateArgs = append(updateArgs, lastRowID, limit)
+		updateSQL := `UPDATE transactions
+SET ` + setSQL + `
+WHERE rowid IN (` + selectSQL + `)` + noChangeSQL
+		updateArgs = append(updateArgs, noChangeArgs...)
+		if _, err := tx.ExecContext(ctx, updateSQL, updateArgs...); err != nil {
+			return err
+		}
+		lastRowID = maxRowID
 	}
 	return nil
 }

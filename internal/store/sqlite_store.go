@@ -2,12 +2,16 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	_ "embed"
 	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
+	"time"
 
 	_ "github.com/ncruces/go-sqlite3/driver"
 	_ "github.com/ncruces/go-sqlite3/vfs/adiantum"
@@ -30,8 +34,15 @@ var rulesMigration string
 //go:embed migrations/0005_performance_indexes.sql
 var performanceIndexesMigration string
 
+//go:embed migrations/0006_round2_indexes.sql
+var round2IndexesMigration string
+
 type SQLiteStore struct {
-	db *sql.DB
+	db                          *sql.DB
+	transactionBatchUpsertMu    sync.Mutex
+	transactionBatchUpsertStmts map[int]*sql.Stmt
+	lookupStmtMu                sync.Mutex
+	lookupStmts                 map[string]*sql.Stmt
 }
 
 func OpenEncrypted(ctx context.Context, path string, key []byte) (*SQLiteStore, error) {
@@ -78,52 +89,117 @@ func OpenDemo(ctx context.Context) (*SQLiteStore, error) {
 }
 
 func (s *SQLiteStore) Close() error {
+	s.transactionBatchUpsertMu.Lock()
+	for rows, stmt := range s.transactionBatchUpsertStmts {
+		_ = stmt.Close()
+		delete(s.transactionBatchUpsertStmts, rows)
+	}
+	s.transactionBatchUpsertMu.Unlock()
+	s.lookupStmtMu.Lock()
+	for key, stmt := range s.lookupStmts {
+		_ = stmt.Close()
+		delete(s.lookupStmts, key)
+	}
+	s.lookupStmtMu.Unlock()
 	return s.db.Close()
 }
 
+type schemaMigration struct {
+	version          int
+	name             string
+	sql              string
+	legacyObjectTyp  string
+	legacyObjectName string
+}
+
+var storeMigrations = []schemaMigration{
+	{1, "initial", initialMigration, "table", "institutions"},
+	{2, "investments_liabilities", investmentsLiabilitiesMigration, "table", "securities"},
+	{3, "budgets", budgetsMigration, "table", "budgets"},
+	{4, "rules", rulesMigration, "table", "rules"},
+	{5, "performance_indexes", performanceIndexesMigration, "index", "idx_transactions_cashflow"},
+	{6, "round2_indexes", round2IndexesMigration, "", ""},
+}
+
 func (s *SQLiteStore) runMigrations(ctx context.Context) error {
-	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'institutions'`).Scan(&count); err != nil {
-		return fmt.Errorf("check migration state: %w", err)
+	if _, err := s.db.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  checksum TEXT NOT NULL,
+  applied_at TEXT NOT NULL
+)`); err != nil {
+		return fmt.Errorf("create schema_migrations: %w", err)
 	}
-	if count == 0 {
-		if _, err := s.db.ExecContext(ctx, initialMigration); err != nil {
-			return fmt.Errorf("run initial migration: %w", err)
+	for _, migration := range storeMigrations {
+		if err := s.applyMigration(ctx, migration); err != nil {
+			return err
 		}
 	}
 	if err := s.migrateProviderItemAlias(ctx); err != nil {
 		return err
 	}
-	for _, migration := range []struct {
-		table string
-		sql   string
-	}{
-		{"securities", investmentsLiabilitiesMigration},
-		{"budgets", budgetsMigration},
-		{"rules", rulesMigration},
-		{"", performanceIndexesMigration},
-	} {
-		if err := s.ensureTableMigration(ctx, migration.table, migration.sql); err != nil {
-			return err
+	return nil
+}
+
+func (s *SQLiteStore) applyMigration(ctx context.Context, migration schemaMigration) error {
+	checksum := migrationChecksum(migration.sql)
+	var recordedChecksum string
+	err := s.db.QueryRowContext(ctx, `SELECT checksum FROM schema_migrations WHERE version = ?`, migration.version).Scan(&recordedChecksum)
+	if err != nil && err != sql.ErrNoRows {
+		return fmt.Errorf("check migration %04d: %w", migration.version, err)
+	}
+	if err == nil {
+		if recordedChecksum != checksum {
+			return fmt.Errorf("migration %04d_%s checksum mismatch", migration.version, migration.name)
 		}
+		return nil
+	}
+	legacyApplied, err := s.legacyMigrationApplied(ctx, migration)
+	if err != nil {
+		return err
+	}
+	if legacyApplied {
+		return s.recordMigration(ctx, s.db, migration, checksum)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, migration.sql); err != nil {
+		return fmt.Errorf("run migration %04d_%s: %w", migration.version, migration.name, err)
+	}
+	if err := s.recordMigration(ctx, tx, migration, checksum); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) legacyMigrationApplied(ctx context.Context, migration schemaMigration) (bool, error) {
+	if migration.legacyObjectName == "" {
+		return false, nil
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type = ? AND name = ?`, migration.legacyObjectTyp, migration.legacyObjectName).Scan(&count); err != nil {
+		return false, fmt.Errorf("check legacy migration %04d state: %w", migration.version, err)
+	}
+	return count != 0, nil
+}
+
+func (s *SQLiteStore) recordMigration(ctx context.Context, exec sqlExecer, migration schemaMigration, checksum string) error {
+	_, err := exec.ExecContext(ctx, `INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)`,
+		migration.version, migration.name, checksum, time.Now().UTC().Format(time.RFC3339))
+	if err != nil {
+		return fmt.Errorf("record migration %04d_%s: %w", migration.version, migration.name, err)
 	}
 	return nil
 }
 
-func (s *SQLiteStore) ensureTableMigration(ctx context.Context, table, migrationSQL string) error {
-	if table != "" {
-		var count int
-		if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&count); err != nil {
-			return fmt.Errorf("check %s migration state: %w", table, err)
-		}
-		if count != 0 {
-			return nil
-		}
-	}
-	if _, err := s.db.ExecContext(ctx, migrationSQL); err != nil {
-		return fmt.Errorf("run migration for %s: %w", table, err)
-	}
-	return nil
+func migrationChecksum(sqlText string) string {
+	sum := sha256.Sum256([]byte(strings.ReplaceAll(sqlText, "\r\n", "\n")))
+	return hex.EncodeToString(sum[:])
 }
 
 func (s *SQLiteStore) migrateProviderItemAlias(ctx context.Context) error {
@@ -150,39 +226,6 @@ func (s *SQLiteStore) migrateProviderItemAlias(ctx context.Context) error {
 	return nil
 }
 
-func nullableMoney(value sql.NullInt64, currency string) (amount *int64, formatted *string) {
-	if !value.Valid {
-		return nil, nil
-	}
-	formattedValue := core.FormatMinorUnits(value.Int64, currency)
-	return &value.Int64, &formattedValue
-}
-
-func source(kind string, provider, providerItemID, providerExternalItemID, institutionID, providerAccountID, providerTransactionID, importSourceID, importBatchID sql.NullString) core.Source {
-	return core.Source{
-		Kind:                   kind,
-		Provider:               stringPtr(provider),
-		ProviderItemID:         stringPtr(providerItemID),
-		ProviderExternalItemID: stringPtr(providerExternalItemID),
-		InstitutionID:          stringPtr(institutionID),
-		ProviderAccountID:      stringPtr(providerAccountID),
-		ProviderTransactionID:  stringPtr(providerTransactionID),
-		ImportSourceID:         stringPtr(importSourceID),
-		ImportBatchID:          stringPtr(importBatchID),
-	}
-}
-
-func nullableString(value string) sql.NullString {
-	return sql.NullString{String: value, Valid: value != ""}
-}
-
-func stringPtr(value sql.NullString) *string {
-	if !value.Valid || value.String == "" {
-		return nil
-	}
-	return &value.String
-}
-
 func displayName(account *core.Account) string {
 	if account.Alias != "" {
 		return account.Alias
@@ -191,18 +234,4 @@ func displayName(account *core.Account) string {
 		return account.Name
 	}
 	return account.OfficialName
-}
-
-func nullString(s *string) sql.NullString {
-	if s == nil || *s == "" {
-		return sql.NullString{}
-	}
-	return sql.NullString{String: *s, Valid: true}
-}
-
-func boolInt(value bool) int {
-	if value {
-		return 1
-	}
-	return 0
 }

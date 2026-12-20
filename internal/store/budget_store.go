@@ -53,13 +53,10 @@ ORDER BY budget_id ASC, name ASC, id ASC`
 	}
 	defer func() { _ = categoryRows.Close() }()
 	for categoryRows.Next() {
-		var bc core.BudgetCategory
-		var categoryID sql.NullString
-		if err := categoryRows.Scan(&bc.ID, &bc.BudgetID, &categoryID, &bc.Name, &bc.LimitMinorUnits, &bc.Currency, &bc.CreatedAt, &bc.UpdatedAt); err != nil {
+		bc, err := scanBudgetCategoryRow(categoryRows)
+		if err != nil {
 			return nil, err
 		}
-		bc.CategoryID = stringPtr(categoryID)
-		bc.Limit = core.FormatMinorUnits(bc.LimitMinorUnits, bc.Currency)
 		categoryMap[bc.BudgetID] = append(categoryMap[bc.BudgetID], bc)
 	}
 	if err := categoryRows.Err(); err != nil {
@@ -144,13 +141,10 @@ ORDER BY name ASC, id ASC`, budgetID)
 	defer func() { _ = rows.Close() }()
 	items := []core.BudgetCategory{}
 	for rows.Next() {
-		var bc core.BudgetCategory
-		var categoryID sql.NullString
-		if err := rows.Scan(&bc.ID, &bc.BudgetID, &categoryID, &bc.Name, &bc.LimitMinorUnits, &bc.Currency, &bc.CreatedAt, &bc.UpdatedAt); err != nil {
+		bc, err := scanBudgetCategoryRow(rows)
+		if err != nil {
 			return nil, err
 		}
-		bc.CategoryID = stringPtr(categoryID)
-		bc.Limit = core.FormatMinorUnits(bc.LimitMinorUnits, bc.Currency)
 		items = append(items, bc)
 	}
 	return items, rows.Err()
