@@ -6,10 +6,15 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -433,6 +438,7 @@ func TestSnapTradeClientRetriesOnRateLimit(t *testing.T) {
 }
 
 type fakeSnapTradeClient struct {
+	mu            sync.Mutex
 	auths         []SnapTradeAuthorization
 	loginURL      string
 	accounts      []SnapTradeAccount
@@ -455,11 +461,122 @@ func (f *fakeSnapTradeClient) ListAccounts(ctx context.Context) ([]SnapTradeAcco
 }
 
 func (f *fakeSnapTradeClient) ListTransactions(ctx context.Context, accountID, startDate, endDate string) ([]SnapTradeTransaction, error) {
+	f.mu.Lock()
 	f.lastStartDate = startDate
 	f.lastEndDate = endDate
+	f.mu.Unlock()
 	return f.txByAccount[accountID], nil
 }
 
 func (f *fakeSnapTradeClient) ListPositions(ctx context.Context, accountID string) ([]SnapTradePosition, error) {
 	return f.posByAccount[accountID], nil
+}
+
+func TestAggregateSnapTradeHoldingsIsDeterministic(t *testing.T) {
+	costBasis := 90.0
+	accounts := []SnapTradeAccount{
+		{ID: "acct_1", Kind: "investment", DisplayName: "One", Currency: "USD"},
+		{ID: "acct_2", Kind: "line_of_credit", DisplayName: "LOC", Currency: "USD"},
+		{ID: "acct_3", Kind: "investment", DisplayName: "Three", Currency: "USD"},
+	}
+	positions := [][]SnapTradePosition{
+		{
+			{SecurityID: "sec_vti", Symbol: "VTI", Name: "VTI", Units: 2, Price: 100, CostBasis: &costBasis, Currency: "USD"},
+			{SecurityID: "sec_vti", Symbol: "VTI", Name: "VTI", Units: 1, Price: 110, Currency: "USD"},
+		},
+		nil,
+		{
+			{SecurityID: "sec_vti", Symbol: "VTI", Name: "VTI", Units: 4, Price: 105, Currency: "USD"},
+		},
+	}
+	first, err := aggregateSnapTradeHoldings("snaptrade:conn", accounts, positions)
+	if err != nil {
+		t.Fatalf("aggregate: %v", err)
+	}
+	for run := 0; run < 5; run++ {
+		again, err := aggregateSnapTradeHoldings("snaptrade:conn", accounts, positions)
+		if err != nil {
+			t.Fatalf("aggregate: %v", err)
+		}
+		if !reflect.DeepEqual(first, again) {
+			t.Fatalf("run %d differs:\n%#v\n%#v", run, first, again)
+		}
+	}
+	if len(first.Accounts) != 3 {
+		t.Fatalf("accounts = %#v", first.Accounts)
+	}
+	if len(first.Securities) != 1 || first.Securities[0].SecurityID != "sec_vti" {
+		t.Fatalf("securities = %#v", first.Securities)
+	}
+	if len(first.Holdings) != 2 {
+		t.Fatalf("holdings = %#v", first.Holdings)
+	}
+	merged := first.Holdings[0]
+	if merged.AccountID != "acct_1" || merged.Quantity != 3 {
+		t.Fatalf("merged holding = %#v", merged)
+	}
+	wantValue := 2*100.0 + 1*110.0
+	if merged.InstitutionValue != wantValue {
+		t.Fatalf("value = %v want %v", merged.InstitutionValue, wantValue)
+	}
+	if merged.CostBasis == nil || *merged.CostBasis != 180 {
+		t.Fatalf("cost basis = %#v", merged.CostBasis)
+	}
+	if first.Holdings[1].AccountID != "acct_3" || first.Holdings[1].Quantity != 4 {
+		t.Fatalf("second holding = %#v", first.Holdings[1])
+	}
+}
+
+func TestAggregateSnapTradeHoldingsRejectsMissingSecurityIdentity(t *testing.T) {
+	accounts := []SnapTradeAccount{{ID: "acct_1", Kind: "investment", Currency: "USD"}}
+	positions := [][]SnapTradePosition{{{Units: 1, Price: 10, Currency: "USD"}}}
+	if _, err := aggregateSnapTradeHoldings("snaptrade:conn", accounts, positions); err == nil {
+		t.Fatal("expected error for position without security ID or symbol")
+	}
+}
+
+func TestParallelMapPreservesOrderAndBoundsConcurrency(t *testing.T) {
+	ctx := context.Background()
+	inputs := []int{0, 1, 2, 3, 4, 5, 6, 7}
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	results, err := parallelMap(ctx, 4, inputs, func(ctx context.Context, input *int) (int, error) {
+		current := inFlight.Add(1)
+		for {
+			peak := maxInFlight.Load()
+			if current <= peak || maxInFlight.CompareAndSwap(peak, current) {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+		inFlight.Add(-1)
+		return *input * 2, nil
+	})
+	if err != nil {
+		t.Fatalf("parallelMap: %v", err)
+	}
+	for i := range inputs {
+		if results[i] != inputs[i]*2 {
+			t.Fatalf("results = %#v", results)
+		}
+	}
+	if peak := maxInFlight.Load(); peak > 4 {
+		t.Fatalf("peak concurrency = %d, want <= 4", peak)
+	}
+}
+
+func TestParallelMapReturnsFirstError(t *testing.T) {
+	ctx := context.Background()
+	inputs := []int{0, 1, 2}
+	wantErr := fmt.Errorf("boom")
+	_, err := parallelMap(ctx, 2, inputs, func(ctx context.Context, input *int) (int, error) {
+		if *input == 0 {
+			return 0, wantErr
+		}
+		time.Sleep(50 * time.Millisecond)
+		return *input, nil
+	})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("err = %v, want %v", err, wantErr)
+	}
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 
 	plaid "github.com/plaid/plaid-go/v49/legacy"
 
@@ -22,25 +21,6 @@ type plaidClient interface {
 	GetTransactions(ctx context.Context, accessToken, startDate, endDate string) ([]plaid.Transaction, error)
 	GetHoldings(ctx context.Context, accessToken string) (plaid.InvestmentsHoldingsGetResponse, error)
 	GetLiabilities(ctx context.Context, accessToken string) (plaid.LiabilitiesGetResponse, error)
-}
-
-type batchTransactionSink interface {
-	UpsertTransactions(context.Context, []Transaction) error
-}
-
-func upsertTransactions(ctx context.Context, sink SyncSink, transactions []Transaction) error {
-	if len(transactions) == 0 {
-		return nil
-	}
-	if batchSink, ok := sink.(batchTransactionSink); ok {
-		return batchSink.UpsertTransactions(ctx, transactions)
-	}
-	for i := range transactions {
-		if err := sink.UpsertTransaction(ctx, &transactions[i]); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 type PlaidPublicTokenExchangeResult struct {
@@ -64,16 +44,7 @@ func (p plaidProvider) Name() string {
 }
 
 func (p plaidProvider) ValidateConfig(ctx context.Context) []ConfigDiagnostic {
-	for _, field := range []string{"client_id", "secret"} {
-		if p.cfg.Fields == nil || p.cfg.Fields[field] == "" {
-			return []ConfigDiagnostic{{
-				Code:     "PROVIDER_CREDENTIALS_MISSING",
-				Message:  "plaid credentials are missing.",
-				Severity: "warn",
-			}}
-		}
-	}
-	return nil
+	return requiredCredentialsDiagnostic(p.cfg, "plaid", "client_id", "secret")
 }
 
 func (p plaidProvider) SearchInstitutions(ctx context.Context, query string) ([]Institution, error) {
@@ -324,26 +295,6 @@ func (p plaidProvider) plaidClient() (plaidClient, error) {
 		Secret:      p.cfg.Fields["secret"],
 		Environment: p.cfg.Fields["environment"],
 	})
-}
-
-func providerListField(cfg config.ProviderConfig, name string) []string {
-	value := cfg.Fields[name]
-	if value == "" {
-		return nil
-	}
-	parts := strings.Split(value, ",")
-	values := make([]string, 0, len(parts))
-	for _, part := range parts {
-		values = append(values, strings.TrimSpace(part))
-	}
-	return values
-}
-
-func linkProductsOrConfig(requestValues []string, cfg config.ProviderConfig, name string) []string {
-	if len(requestValues) > 0 {
-		return requestValues
-	}
-	return providerListField(cfg, name)
 }
 
 func plaidItemProductNames(item *plaid.ItemWithConsentFields, fallback []string) []string {

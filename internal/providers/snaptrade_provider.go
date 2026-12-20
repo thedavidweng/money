@@ -41,16 +41,7 @@ func (p snapTradeProvider) Name() string {
 }
 
 func (p snapTradeProvider) ValidateConfig(ctx context.Context) []ConfigDiagnostic {
-	for _, field := range []string{"client_id", "consumer_key"} {
-		if p.cfg.Fields == nil || p.cfg.Fields[field] == "" {
-			return []ConfigDiagnostic{{
-				Code:     "PROVIDER_CREDENTIALS_MISSING",
-				Message:  "snaptrade credentials are missing.",
-				Severity: "warn",
-			}}
-		}
-	}
-	return nil
+	return requiredCredentialsDiagnostic(p.cfg, "snaptrade", "client_id", "consumer_key")
 }
 
 func (p snapTradeProvider) SearchInstitutions(ctx context.Context, query string) ([]Institution, error) {
@@ -154,16 +145,21 @@ func (p snapTradeProvider) Sync(ctx context.Context, item *ProviderItem, sink Sy
 	}
 
 	startDate := snapTradeStartDate(item.TransactionCursor)
-	for i := range accounts {
-		txs, err := client.ListTransactions(ctx, accounts[i].ID, startDate, "")
+	mappedByAccount, err := parallelMap(ctx, providerFanoutWorkers(len(accounts)), accounts, func(ctx context.Context, acct *SnapTradeAccount) ([]Transaction, error) {
+		txs, err := client.ListTransactions(ctx, acct.ID, startDate, "")
 		if err != nil {
+			return nil, err
+		}
+		return mapSnapTradeTransactions(item.ID, acct.ID, acct.Currency, txs), nil
+	})
+	if err != nil {
+		return SyncResult{}, err
+	}
+	for i := range mappedByAccount {
+		if err := upsertTransactions(ctx, sink, mappedByAccount[i]); err != nil {
 			return SyncResult{}, err
 		}
-		mapped := mapSnapTradeTransactions(item.ID, accounts[i].ID, accounts[i].Currency, txs)
-		if err := upsertTransactions(ctx, sink, mapped); err != nil {
-			return SyncResult{}, err
-		}
-		result.TransactionsAdded += len(mapped)
+		result.TransactionsAdded += len(mappedByAccount[i])
 	}
 
 	if watermark := snapTradeTransactionWatermark(accounts); watermark != "" {
@@ -184,13 +180,19 @@ func (p snapTradeProvider) QueryTransactions(ctx context.Context, item *Provider
 		return nil, err
 	}
 	accounts := filterSnapTradeAccounts(allAccounts, item.ProviderExternalItemID)
-	out := []Transaction{}
-	for i := range accounts {
-		txs, err := client.ListTransactions(ctx, accounts[i].ID, startDate, endDate)
+	mappedByAccount, err := parallelMap(ctx, providerFanoutWorkers(len(accounts)), accounts, func(ctx context.Context, acct *SnapTradeAccount) ([]Transaction, error) {
+		txs, err := client.ListTransactions(ctx, acct.ID, startDate, endDate)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, mapSnapTradeTransactions(item.ID, accounts[i].ID, accounts[i].Currency, txs)...)
+		return mapSnapTradeTransactions(item.ID, acct.ID, acct.Currency, txs), nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := []Transaction{}
+	for i := range mappedByAccount {
+		out = append(out, mappedByAccount[i]...)
 	}
 	return out, nil
 }
@@ -206,6 +208,22 @@ func (p snapTradeProvider) QueryHoldings(ctx context.Context, item *ProviderItem
 	}
 	accounts := filterSnapTradeAccounts(allAccounts, item.ProviderExternalItemID)
 
+	positionsByAccount, err := parallelMap(ctx, providerFanoutWorkers(len(accounts)), accounts, func(ctx context.Context, acct *SnapTradeAccount) ([]SnapTradePosition, error) {
+		if strings.EqualFold(acct.Kind, "line_of_credit") {
+			return nil, nil
+		}
+		return client.ListPositions(ctx, acct.ID)
+	})
+	if err != nil {
+		return InvestmentHoldings{}, err
+	}
+	return aggregateSnapTradeHoldings(item.ID, accounts, positionsByAccount)
+}
+
+// aggregateSnapTradeHoldings folds per-account positions into normalized investment
+// holdings. Iteration follows input account and position order exactly, so output is
+// deterministic for a given input.
+func aggregateSnapTradeHoldings(providerItemID string, accounts []SnapTradeAccount, positionsByAccount [][]SnapTradePosition) (InvestmentHoldings, error) {
 	out := InvestmentHoldings{
 		Accounts: make([]FinancialAccount, 0, len(accounts)),
 	}
@@ -218,13 +236,13 @@ func (p snapTradeProvider) QueryHoldings(ctx context.Context, item *ProviderItem
 	holdingOrder := []string{}
 	for i := range accounts {
 		acct := &accounts[i]
-		out.Accounts = append(out.Accounts, mapSnapTradeAccount(item.ID, acct))
+		out.Accounts = append(out.Accounts, mapSnapTradeAccount(providerItemID, acct))
 		if strings.EqualFold(acct.Kind, "line_of_credit") {
 			continue
 		}
-		positions, err := client.ListPositions(ctx, acct.ID)
-		if err != nil {
-			return InvestmentHoldings{}, err
+		var positions []SnapTradePosition
+		if i < len(positionsByAccount) {
+			positions = positionsByAccount[i]
 		}
 		for j := range positions {
 			pos := &positions[j]

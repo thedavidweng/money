@@ -3,7 +3,9 @@ package syncer
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/thedavidweng/money/internal/providers"
 	"github.com/thedavidweng/money/internal/store"
@@ -337,6 +339,7 @@ func (r fakeRegistry) Get(name string) (providers.Provider, bool) {
 }
 
 type fakeSyncProvider struct {
+	mu         sync.Mutex
 	name       string
 	item       providers.ProviderItem
 	result     providers.SyncResult
@@ -369,7 +372,9 @@ func (p *fakeSyncProvider) ExchangeLinkToken(ctx context.Context, session *provi
 }
 
 func (p *fakeSyncProvider) Sync(ctx context.Context, item *providers.ProviderItem, sink providers.SyncSink) (providers.SyncResult, error) {
+	p.mu.Lock()
 	p.item = *item
+	p.mu.Unlock()
 	if err := p.failByItem[item.ID]; err != nil {
 		return providers.SyncResult{}, err
 	}
@@ -382,4 +387,51 @@ func (p *fakeSyncProvider) QueryTransactions(ctx context.Context, item *provider
 
 func (p *fakeSyncProvider) QueryHoldings(ctx context.Context, item *providers.ProviderItem) (providers.InvestmentHoldings, error) {
 	return p.holdings, nil
+}
+
+func TestSyncParallelPreservesInputOrder(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.OpenEncrypted(ctx, t.TempDir()+"/money.db", []byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	wantOrder := []string{}
+	for i := 0; i < 8; i++ {
+		id := "pi_order_" + string(rune('a'+i))
+		wantOrder = append(wantOrder, id)
+		if err := db.StoreLinkedProviderItem(ctx, &store.LinkedProviderItem{
+			Institution: store.LinkedInstitution{ID: "inst_order", Name: "Bank", Provider: "plaid", ProviderInstitutionID: "ins_order"},
+			Item:        store.LinkedItem{ID: id, Provider: "plaid", InstitutionID: "inst_order", ProviderExternalItemID: "ext_" + id, EncryptedAccessToken: []byte("token"), Status: "active"},
+		}); err != nil {
+			t.Fatalf("store linked item: %v", err)
+		}
+	}
+	provider := &reverseLatencyProvider{result: providers.SyncResult{Provider: "plaid", AccountsSeen: 1}}
+
+	result, err := Sync(ctx, db, fakeRegistry{provider: provider}, Options{Provider: "plaid"})
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if len(result.Items) != len(wantOrder) {
+		t.Fatalf("items = %#v", result.Items)
+	}
+	for i, id := range wantOrder {
+		if result.Items[i].ProviderItemID != id || result.Items[i].Status != "ok" {
+			t.Fatalf("item %d = %#v, want %q", i, result.Items[i], id)
+		}
+	}
+}
+
+type reverseLatencyProvider struct {
+	fakeSyncProvider
+	result providers.SyncResult
+}
+
+func (p *reverseLatencyProvider) Name() string { return "plaid" }
+
+func (p *reverseLatencyProvider) Sync(ctx context.Context, item *providers.ProviderItem, sink providers.SyncSink) (providers.SyncResult, error) {
+	last := item.ID[len(item.ID)-1] - 'a'
+	time.Sleep(time.Duration(7-last) * 5 * time.Millisecond)
+	return p.result, nil
 }

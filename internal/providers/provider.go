@@ -6,6 +6,9 @@ package providers
 import (
 	"context"
 	"fmt"
+	"strings"
+
+	"github.com/thedavidweng/money/internal/config"
 
 	"github.com/thedavidweng/money/internal/core"
 )
@@ -26,6 +29,42 @@ type (
 	Liability          = core.Liability
 	SyncSink           = core.SyncSink
 )
+
+// requiredCredentialsDiagnostic centralizes the missing-credential diagnostic every
+// provider reports for its required config fields.
+func requiredCredentialsDiagnostic(cfg config.ProviderConfig, provider string, fields ...string) []ConfigDiagnostic {
+	for _, field := range fields {
+		if cfg.Fields == nil || cfg.Fields[field] == "" {
+			return []ConfigDiagnostic{{
+				Code:     "PROVIDER_CREDENTIALS_MISSING",
+				Message:  provider + " credentials are missing.",
+				Severity: "warn",
+			}}
+		}
+	}
+	return nil
+}
+
+// providerListField parses a comma-separated provider config field into trimmed values.
+func providerListField(cfg config.ProviderConfig, name string) []string {
+	value := cfg.Fields[name]
+	if value == "" {
+		return nil
+	}
+	parts := strings.Split(value, ",")
+	values := make([]string, 0, len(parts))
+	for _, part := range parts {
+		values = append(values, strings.TrimSpace(part))
+	}
+	return values
+}
+
+func linkProductsOrConfig(requestValues []string, cfg config.ProviderConfig, name string) []string {
+	if len(requestValues) > 0 {
+		return requestValues
+	}
+	return providerListField(cfg, name)
+}
 
 type Provider interface {
 	Name() string
