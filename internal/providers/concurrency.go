@@ -33,8 +33,9 @@ func parallelMap[T, R any](ctx context.Context, workers int, inputs []T, fn func
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	results := make([]R, len(inputs))
-	var firstErr error
-	var errOnce sync.Once
+	errs := make([]error, len(inputs))
+	finished := make([]bool, len(inputs))
+	var once sync.Once
 	semaphore := make(chan struct{}, workers)
 	var wg sync.WaitGroup
 	for i := range inputs {
@@ -48,22 +49,27 @@ func parallelMap[T, R any](ctx context.Context, workers int, inputs []T, fn func
 			}
 			defer func() { <-semaphore }()
 			result, err := fn(ctx, &inputs[index])
+			finished[index] = true
 			if err != nil {
-				errOnce.Do(func() {
-					firstErr = err
-					cancel()
-				})
+				errs[index] = err
+				once.Do(cancel)
 				return
 			}
 			results[index] = result
 		}(i)
 	}
 	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
+	// The returned error is the lowest-index failure, so error selection is
+	// deterministic and matches serial input-order semantics.
+	for i := range errs {
+		if errs[i] != nil {
+			return nil, errs[i]
+		}
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	for i := range finished {
+		if !finished[i] {
+			return nil, ctx.Err()
+		}
 	}
 	return results, nil
 }
