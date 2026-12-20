@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/thedavidweng/money/internal/core"
@@ -188,13 +189,13 @@ func parseMonarchPayload(r io.Reader) (monarchParsedPayload, error) {
 		if !ok {
 			return monarchParsedPayload{}, fmt.Errorf("expected Monarch export key")
 		}
-		switch key {
-		case "accounts":
+		switch {
+		case strings.EqualFold(key, "accounts"):
 			payload.accounts = nil
 			if err := decodeMonarchAccounts(decoder, &payload.accounts); err != nil {
 				return monarchParsedPayload{}, err
 			}
-		case "transactions":
+		case strings.EqualFold(key, "transactions"):
 			payload.transactions = nil
 			if err := decodeMonarchTransactions(decoder, &payload.transactions, &hasher); err != nil {
 				return monarchParsedPayload{}, err

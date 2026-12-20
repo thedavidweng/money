@@ -53,6 +53,19 @@ func TestMonarchImporter_Import_UsesSingularFallbackWithoutBatchStore(t *testing
 	}
 }
 
+func TestMonarchImporter_Import_CaseInsensitiveTopLevelKeys(t *testing.T) {
+	input := `{"Accounts":[{"id":"m_acc","name":"Bank","type":"CHECKING","subtype":"","balance":100,"currency":"USD"}],"Transactions":[{"id":"m_tx","account_id":"m_acc","date":"2026-05-01","amount":-1,"currency":"USD","name":"Test","merchant_name":"Test","category":"","pending":false}]}`
+	store := &mockImportStore{inserted: true}
+
+	result, err := (&MonarchImporter{}).Import(context.Background(), store, "batch1", strings.NewReader(input))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.AccountsImported != 1 || result.TransactionsImported != 1 {
+		t.Fatalf("imported %d accounts and %d transactions, want 1 and 1", result.AccountsImported, result.TransactionsImported)
+	}
+}
+
 func TestMonarchImporter_ImportFullFlowWithAccountsAndTransactions(t *testing.T) {
 	json := `{
 		"accounts": [
