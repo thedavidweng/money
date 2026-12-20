@@ -2,9 +2,86 @@ package importsource
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 )
+
+func monarchBenchInput(count int) string {
+	var input strings.Builder
+	input.WriteString(`{"accounts":[{"id":"m_acc","name":"Bank","type":"CHECKING","subtype":"","balance":100,"currency":"USD"}],"transactions":[`)
+	for i := 0; i < count; i++ {
+		if i > 0 {
+			input.WriteByte(',')
+		}
+		fmt.Fprintf(&input, `{"id":"m_tx_%d","account_id":"m_acc","date":"2026-05-01","amount":-%d.00,"currency":"USD","name":"Test %d","merchant_name":"Test","category":"","pending":false}`, i, i+1, i)
+	}
+	input.WriteString(`]}`)
+	return input.String()
+}
+
+func TestMonarchImporter_Import_UsesBatchStoreIn500RowChunks(t *testing.T) {
+	store := &mockBatchImportStore{inserted: true}
+
+	result, err := (&MonarchImporter{}).Import(context.Background(), store, "batch1", strings.NewReader(monarchBenchInput(501)))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.TransactionsImported != 501 {
+		t.Fatalf("TransactionsImported = %d, want 501", result.TransactionsImported)
+	}
+	if len(store.batchSizes) != 2 || store.batchSizes[0] != 500 || store.batchSizes[1] != 1 {
+		t.Fatalf("batch sizes = %v, want [500 1]", store.batchSizes)
+	}
+	if store.singularCalls != 0 {
+		t.Fatalf("singular calls = %d, want 0", store.singularCalls)
+	}
+}
+
+func TestMonarchImporter_Import_UsesSingularFallbackWithoutBatchStore(t *testing.T) {
+	store := &countingSingularStore{mockImportStore: mockImportStore{inserted: true}}
+
+	result, err := (&MonarchImporter{}).Import(context.Background(), store, "batch1", strings.NewReader(monarchBenchInput(2)))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.TransactionsImported != 2 {
+		t.Fatalf("TransactionsImported = %d, want 2", result.TransactionsImported)
+	}
+	if store.singularCalls != 2 {
+		t.Fatalf("singular calls = %d, want 2", store.singularCalls)
+	}
+}
+
+func TestMonarchImporter_Import_CaseInsensitiveTopLevelKeys(t *testing.T) {
+	input := `{"Accounts":[{"id":"m_acc","name":"Bank","type":"CHECKING","subtype":"","balance":100,"currency":"USD"}],"Transactions":[{"id":"m_tx","account_id":"m_acc","date":"2026-05-01","amount":-1,"currency":"USD","name":"Test","merchant_name":"Test","category":"","pending":false}]}`
+	store := &mockImportStore{inserted: true}
+
+	result, err := (&MonarchImporter{}).Import(context.Background(), store, "batch1", strings.NewReader(input))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.AccountsImported != 1 || result.TransactionsImported != 1 {
+		t.Fatalf("imported %d accounts and %d transactions, want 1 and 1", result.AccountsImported, result.TransactionsImported)
+	}
+}
+
+func TestMonarchImporter_Import_SingularFallbackWritesRowsBeforeUnknownAccount(t *testing.T) {
+	input := `{"accounts":[{"id":"m_acc","name":"Bank","type":"CHECKING","subtype":"","balance":100,"currency":"USD"}],"transactions":[{"id":"m_tx1","account_id":"m_acc","date":"2026-05-01","amount":-1,"currency":"USD","name":"Test","merchant_name":"Test","category":"","pending":false},{"id":"m_tx2","account_id":"missing","date":"2026-05-01","amount":-2,"currency":"USD","name":"Test 2","merchant_name":"Test","category":"","pending":false}]}`
+	store := &countingSingularStore{mockImportStore: mockImportStore{inserted: true}}
+
+	result, err := (&MonarchImporter{}).Import(context.Background(), store, "batch1", strings.NewReader(input))
+	importErr, ok := err.(ImportError)
+	if !ok || importErr.Code != "UNKNOWN_ACCOUNT" {
+		t.Fatalf("err = %v, want UNKNOWN_ACCOUNT", err)
+	}
+	if result.TransactionsImported != 1 {
+		t.Fatalf("TransactionsImported = %d, want 1", result.TransactionsImported)
+	}
+	if len(store.transactions) != 1 {
+		t.Fatalf("transactions written = %d, want 1", len(store.transactions))
+	}
+}
 
 func TestMonarchImporter_ImportFullFlowWithAccountsAndTransactions(t *testing.T) {
 	json := `{
@@ -179,6 +256,9 @@ func TestMonarchImporter_HashConsistency(t *testing.T) {
 	h2 := hashMonarchRow(&mt)
 	if h1 != h2 {
 		t.Errorf("same input produced different hashes: %s != %s", h1, h2)
+	}
+	if h1 != "5c2e5914063c8cc22073cc307673bfee2b9e35bc0be9f60aafc79df749ee0184" {
+		t.Errorf("hash = %q, want compatibility hash", h1)
 	}
 
 	// Different amount should produce different hash.
