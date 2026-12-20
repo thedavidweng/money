@@ -99,7 +99,8 @@ func (p snapTradeProvider) ExchangeLinkToken(ctx context.Context, session *LinkS
 		if err != nil {
 			return LinkedItem{}, err
 		}
-		for _, auth := range auths {
+		for i := range auths {
+			auth := &auths[i]
 			if !auth.Disabled && !seen[auth.ID] {
 				return p.linkedItem(auth), nil
 			}
@@ -124,11 +125,11 @@ func (p snapTradeProvider) ListExistingItems(ctx context.Context) ([]LinkedItem,
 		return nil, err
 	}
 	items := make([]LinkedItem, 0, len(auths))
-	for _, auth := range auths {
-		if auth.Disabled {
+	for i := range auths {
+		if auths[i].Disabled {
 			continue
 		}
-		items = append(items, p.linkedItem(auth))
+		items = append(items, p.linkedItem(&auths[i]))
 	}
 	return items, nil
 }
@@ -177,7 +178,7 @@ func (p snapTradeProvider) Sync(ctx context.Context, item *ProviderItem, sink Sy
 	return result, nil
 }
 
-func (p snapTradeProvider) QueryHoldings(ctx context.Context, item ProviderItem) (InvestmentHoldings, error) {
+func (p snapTradeProvider) QueryHoldings(ctx context.Context, item *ProviderItem) (InvestmentHoldings, error) {
 	client, err := p.snapTradeClient()
 	if err != nil {
 		return InvestmentHoldings{}, err
@@ -247,7 +248,7 @@ func (p snapTradeProvider) snapTradeClient() (snapTradeAPI, error) {
 	if p.client != nil {
 		return p.client, nil
 	}
-	return NewSnapTradeClient(SnapTradeClientConfig{
+	return NewSnapTradeClient(&SnapTradeClientConfig{
 		ClientID:    p.cfg.Fields["client_id"],
 		ConsumerKey: p.cfg.Fields["consumer_key"],
 		UserID:      p.cfg.Fields["user_id"],
@@ -256,7 +257,7 @@ func (p snapTradeProvider) snapTradeClient() (snapTradeAPI, error) {
 	})
 }
 
-func (p snapTradeProvider) linkedItem(auth SnapTradeAuthorization) LinkedItem {
+func (p snapTradeProvider) linkedItem(auth *SnapTradeAuthorization) LinkedItem {
 	instKey := auth.BrokerageSlug
 	if instKey == "" {
 		instKey = auth.BrokerageID
@@ -297,9 +298,9 @@ func filterSnapTradeAccounts(accounts []SnapTradeAccount, connectionID string) [
 		return accounts
 	}
 	filtered := make([]SnapTradeAccount, 0, len(accounts))
-	for _, acct := range accounts {
-		if acct.ConnectionID == connectionID {
-			filtered = append(filtered, acct)
+	for i := range accounts {
+		if accounts[i].ConnectionID == connectionID {
+			filtered = append(filtered, accounts[i])
 		}
 	}
 	return filtered

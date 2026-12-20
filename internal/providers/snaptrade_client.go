@@ -41,7 +41,7 @@ type SnapTradeClient struct {
 	sleep       func(context.Context, time.Duration) error
 }
 
-func NewSnapTradeClient(cfg SnapTradeClientConfig) (*SnapTradeClient, error) {
+func NewSnapTradeClient(cfg *SnapTradeClientConfig) (*SnapTradeClient, error) {
 	if strings.TrimSpace(cfg.ClientID) == "" || strings.TrimSpace(cfg.ConsumerKey) == "" {
 		return nil, fmt.Errorf("snaptrade client ID and consumer key are required")
 	}
@@ -198,7 +198,8 @@ func (c *SnapTradeClient) ListAccounts(ctx context.Context) ([]SnapTradeAccount,
 		return nil, err
 	}
 	accounts := make([]SnapTradeAccount, 0, len(resp.Results))
-	for _, item := range resp.Results {
+	for i := range resp.Results {
+		item := &resp.Results[i]
 		var netVal float64
 		currency := "USD"
 		if item.NetValue != nil {
@@ -310,7 +311,8 @@ func (c *SnapTradeClient) ListPositions(ctx context.Context, accountID string) (
 		return nil, err
 	}
 	positions := make([]SnapTradePosition, 0, len(resp.Results))
-	for _, item := range resp.Results {
+	for i := range resp.Results {
+		item := &resp.Results[i]
 		units, err := parseSnapTradeDecimal(item.Units)
 		if err != nil {
 			return nil, fmt.Errorf("parse snaptrade position units %q: %w", item.Units, err)
@@ -357,7 +359,7 @@ func (c *SnapTradeClient) ListPositions(ctx context.Context, accountID string) (
 	return positions, nil
 }
 
-func (c *SnapTradeClient) doJSON(ctx context.Context, method, path string, extraQuery [][2]string, body any, out any) error {
+func (c *SnapTradeClient) doJSON(ctx context.Context, method, path string, extraQuery [][2]string, body, out any) error {
 	const maxAttempts = 4
 	var bodyBytes []byte
 	var canonicalContent any

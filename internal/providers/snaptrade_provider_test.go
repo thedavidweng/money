@@ -91,7 +91,7 @@ func TestSnapTradeClientPaginatesTransactionsAndVerifiesSignature(t *testing.T) 
 	}))
 	defer server.Close()
 
-	client, err := NewSnapTradeClient(SnapTradeClientConfig{
+	client, err := NewSnapTradeClient(&SnapTradeClientConfig{
 		ClientID:    "PERS-TEST",
 		ConsumerKey: "secret-key",
 		BaseURL:     server.URL,
@@ -218,7 +218,7 @@ func TestSnapTradeProviderSyncAndQueryHoldings(t *testing.T) {
 		t.Fatalf("transactions = %#v", sink.transactions)
 	}
 
-	holdings, err := provider.QueryHoldings(context.Background(), ProviderItem{
+	holdings, err := provider.QueryHoldings(context.Background(), &ProviderItem{
 		ID:                     "snaptrade:auth_1",
 		Provider:               "snaptrade",
 		ProviderExternalItemID: "auth_1",
@@ -263,7 +263,7 @@ func TestSnapTradeClientRetriesOnRateLimit(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client, err := NewSnapTradeClient(SnapTradeClientConfig{
+	client, err := NewSnapTradeClient(&SnapTradeClientConfig{
 		ClientID:    "PERS-TEST",
 		ConsumerKey: "secret",
 		BaseURL:     server.URL,
