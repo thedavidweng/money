@@ -3,6 +3,7 @@ package providers
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	plaid "github.com/plaid/plaid-go/v49/legacy"
@@ -14,6 +15,7 @@ type plaidClient interface {
 	CreateLinkToken(ctx context.Context, request *plaid.LinkTokenCreateRequest) (string, error)
 	CreateSandboxPublicToken(ctx context.Context, institutionID string, products []plaid.Products) (string, error)
 	ExchangePublicToken(ctx context.Context, publicToken string) (PlaidPublicTokenExchangeResult, error)
+	GetItem(ctx context.Context, accessToken string) (plaid.ItemWithConsentFields, error)
 	SearchInstitutions(ctx context.Context, request *plaid.InstitutionsSearchRequest) ([]plaid.Institution, error)
 	GetAccounts(ctx context.Context, accessToken string) ([]plaid.AccountBase, error)
 	SyncTransactions(ctx context.Context, accessToken, cursor string) (plaid.TransactionsSyncResponse, error)
@@ -50,6 +52,8 @@ type plaidProvider struct {
 	cfg    config.ProviderConfig
 	client plaidClient
 }
+
+var _ HoldingQuerier = plaidProvider{}
 
 func newPlaidProvider(cfg config.ProviderConfig) plaidProvider {
 	return plaidProvider{cfg: cfg}
@@ -109,12 +113,13 @@ func (p plaidProvider) CreateLinkSession(ctx context.Context, request *LinkReque
 	if err != nil {
 		return LinkSession{}, err
 	}
+	products := linkProductsOrConfig(request.Products, p.cfg, "products")
 	linkTokenRequest, err := BuildPlaidLinkTokenCreateRequest(&PlaidLinkTokenRequestConfig{
 		ClientName:                  "money",
 		Language:                    "en",
 		ClientUserID:                request.State,
-		Products:                    providerListField(p.cfg, "products"),
-		CountryCodes:                providerListField(p.cfg, "country_codes"),
+		Products:                    products,
+		CountryCodes:                linkProductsOrConfig(request.CountryCodes, p.cfg, "country_codes"),
 		RedirectURI:                 request.RedirectURI,
 		InstitutionID:               request.Institution.ProviderInstitutionID,
 		AdditionalConsentedProducts: linkProductsOrConfig(request.AdditionalConsentedProducts, p.cfg, "additional_consented_products"),
@@ -128,7 +133,7 @@ func (p plaidProvider) CreateLinkSession(ctx context.Context, request *LinkReque
 	if err != nil {
 		return LinkSession{}, err
 	}
-	return LinkSession{Provider: "plaid", LinkToken: linkToken, State: request.State}, nil
+	return LinkSession{Provider: "plaid", LinkToken: linkToken, State: request.State, Products: products}, nil
 }
 
 func (p plaidProvider) CreateSandboxPublicToken(ctx context.Context, request SandboxPublicTokenRequest) (string, error) {
@@ -164,6 +169,10 @@ func (p plaidProvider) ExchangeLinkToken(ctx context.Context, session *LinkSessi
 	if err != nil {
 		return LinkedItem{}, err
 	}
+	plaidItem, err := client.GetItem(ctx, exchanged.AccessToken)
+	if err != nil {
+		return LinkedItem{}, err
+	}
 	institutionID := providerScopedID("plaid", callback.Metadata.Institution.ID)
 	return LinkedItem{
 		Institution: Institution{
@@ -180,7 +189,7 @@ func (p plaidProvider) ExchangeLinkToken(ctx context.Context, session *LinkSessi
 			EncryptedAccessToken:   []byte(exchanged.AccessToken),
 			ExternalUserID:         session.State,
 			Status:                 "active",
-			Products:               linkProductsOrConfig(session.Products, p.cfg, "products"),
+			Products:               plaidItemProductNames(&plaidItem, linkProductsOrConfig(session.Products, p.cfg, "products")),
 		},
 	}, nil
 }
@@ -205,6 +214,44 @@ func (p plaidProvider) QueryTransactions(ctx context.Context, item *ProviderItem
 	return transactions, nil
 }
 
+func (p plaidProvider) QueryHoldings(ctx context.Context, item *ProviderItem) (InvestmentHoldings, error) {
+	client, err := p.plaidClient()
+	if err != nil {
+		return InvestmentHoldings{}, err
+	}
+	accessToken := string(item.EncryptedAccessToken)
+	if accessToken == "" {
+		return InvestmentHoldings{}, fmt.Errorf("plaid access token is required")
+	}
+	response, err := client.GetHoldings(ctx, accessToken)
+	if err != nil {
+		return InvestmentHoldings{}, err
+	}
+	plaidAccounts := response.GetAccounts()
+	accounts := make([]FinancialAccount, 0, len(plaidAccounts))
+	for i := range plaidAccounts {
+		accounts = append(accounts, mapPlaidSDKInvestmentAccount(item.ID, &plaidAccounts[i]))
+	}
+	plaidSecurities := response.GetSecurities()
+	securities := make([]InvestmentSecurity, 0, len(plaidSecurities))
+	for i := range plaidSecurities {
+		securities = append(securities, mapPlaidSDKSecurity(&plaidSecurities[i]))
+	}
+	plaidHoldings := response.GetHoldings()
+	holdings := make([]InvestmentHolding, 0, len(plaidHoldings))
+	for i := range plaidHoldings {
+		holdings = append(holdings, mapPlaidSDKHolding(&plaidHoldings[i]))
+	}
+	if err := normalizeInvestmentHoldings(accounts, securities, holdings); err != nil {
+		return InvestmentHoldings{}, err
+	}
+	return InvestmentHoldings{
+		Accounts:   accounts,
+		Holdings:   holdings,
+		Securities: securities,
+	}, nil
+}
+
 func (p plaidProvider) Sync(ctx context.Context, item *ProviderItem, sink SyncSink) (SyncResult, error) {
 	client, err := p.plaidClient()
 	if err != nil {
@@ -225,6 +272,9 @@ func (p plaidProvider) Sync(ctx context.Context, item *ProviderItem, sink SyncSi
 			return SyncResult{}, err
 		}
 		result.AccountsSeen++
+	}
+	if len(item.Products) > 0 && !slices.Contains(item.Products, "transactions") {
+		return result, nil
 	}
 
 	cursor := item.TransactionCursor
@@ -296,11 +346,55 @@ func linkProductsOrConfig(requestValues []string, cfg config.ProviderConfig, nam
 	return providerListField(cfg, name)
 }
 
+func plaidItemProductNames(item *plaid.ItemWithConsentFields, fallback []string) []string {
+	var products []plaid.Products
+	if item != nil {
+		if item.Products != nil {
+			products = *item.Products
+		} else {
+			products = item.BilledProducts
+		}
+	}
+	if len(products) == 0 {
+		return append([]string(nil), fallback...)
+	}
+	names := make([]string, 0, len(products))
+	seen := map[string]bool{}
+	for _, product := range products {
+		name := string(product)
+		if name != "" && !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return append([]string(nil), fallback...)
+	}
+	return names
+}
+
 func providerScopedID(provider, externalID string) string {
 	return provider + ":" + externalID
 }
 
 func mapPlaidSDKAccount(providerItemID string, account *plaid.AccountBase) FinancialAccount {
+	balances := account.GetBalances()
+	return MapPlaidAccount(&PlaidAccount{
+		ProviderItemID:    providerItemID,
+		ProviderAccountID: account.GetAccountId(),
+		Name:              account.GetName(),
+		OfficialName:      account.GetOfficialName(),
+		Mask:              account.GetMask(),
+		Type:              string(account.GetType()),
+		Subtype:           string(account.GetSubtype()),
+		CurrentBalance:    balances.GetCurrent(),
+		AvailableBalance:  plaidNullableFloat(balances.GetAvailableOk()),
+		AvailableCredit:   plaidNullableFloat(balances.GetLimitOk()),
+		Currency:          plaidCurrency(balances.GetIsoCurrencyCode(), balances.GetUnofficialCurrencyCode()),
+	})
+}
+
+func mapPlaidSDKInvestmentAccount(providerItemID string, account *plaid.InvestmentAccount) FinancialAccount {
 	balances := account.GetBalances()
 	return MapPlaidAccount(&PlaidAccount{
 		ProviderItemID:    providerItemID,
@@ -333,6 +427,33 @@ func mapPlaidSDKTransaction(providerItemID string, transaction *plaid.Transactio
 		ProviderCategory:      category,
 		ProviderSubcategory:   subcategory,
 	})
+}
+
+func mapPlaidSDKSecurity(security *plaid.Security) InvestmentSecurity {
+	return InvestmentSecurity{
+		SecurityID:     security.GetSecurityId(),
+		ISIN:           plaidNullableString(security.GetIsinOk()),
+		CUSIP:          plaidNullableString(security.GetCusipOk()),
+		SEDOL:          plaidNullableString(security.GetSedolOk()),
+		Name:           security.GetName(),
+		TickerSymbol:   plaidNullableString(security.GetTickerSymbolOk()),
+		Type:           security.GetType(),
+		ClosePrice:     security.GetClosePrice(),
+		ClosePriceAsOf: plaidNullableString(security.GetClosePriceAsOfOk()),
+		Currency:       plaidCurrency(security.GetIsoCurrencyCode(), security.GetUnofficialCurrencyCode()),
+	}
+}
+
+func mapPlaidSDKHolding(holding *plaid.Holding) InvestmentHolding {
+	return InvestmentHolding{
+		AccountID:        holding.GetAccountId(),
+		SecurityID:       holding.GetSecurityId(),
+		Quantity:         holding.GetQuantity(),
+		InstitutionPrice: holding.GetInstitutionPrice(),
+		InstitutionValue: holding.GetInstitutionValue(),
+		CostBasis:        plaidNullableFloat(holding.GetCostBasisOk()),
+		Currency:         plaidCurrency(holding.GetIsoCurrencyCode(), holding.GetUnofficialCurrencyCode()),
+	}
 }
 
 func plaidNullableFloat(value *float64, ok bool) *float64 {
