@@ -2,6 +2,7 @@ package providers
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -335,15 +336,22 @@ func TestPlaidProviderSyncFallsBackToSingleTransactionUpserts(t *testing.T) {
 	}
 }
 
-func TestPlaidProviderSyncSkipsTransactionsWithoutTransactionsProduct(t *testing.T) {
-	client := &fakePlaidLinkTokenClient{}
+func TestPlaidProviderSyncImportsInvestmentTransactions(t *testing.T) {
+	client := &fakePlaidLinkTokenClient{
+		accounts: []plaid.AccountBase{{AccountId: "brokerage"}},
+		investmentTransactions: []plaid.InvestmentTransaction{
+			{InvestmentTransactionId: "credit", AccountId: "brokerage", Date: "2026-11-27", Amount: -20347, Name: "MoneyLink", IsoCurrencyCode: nullablePlaidString("USD")},
+			{InvestmentTransactionId: "debit", AccountId: "brokerage", Date: "2026-11-27", Amount: 26.02, Name: "MoneyLink", IsoCurrencyCode: nullablePlaidString("USD")},
+		},
+	}
 	provider := plaidProvider{client: client}
+	sink := &recordingSyncSink{}
 
 	result, err := provider.Sync(context.Background(), &ProviderItem{
 		ID:                   "pi_1",
 		EncryptedAccessToken: []byte("access-token"),
 		Products:             []string{"investments"},
-	}, &recordingSyncSink{})
+	}, sink)
 	if err != nil {
 		t.Fatalf("sync: %v", err)
 	}
@@ -352,6 +360,55 @@ func TestPlaidProviderSyncSkipsTransactionsWithoutTransactionsProduct(t *testing
 	}
 	if result.NextTransactionCursor != "" {
 		t.Fatalf("next cursor = %q", result.NextTransactionCursor)
+	}
+	if result.TransactionsAdded != 2 || !slices.Equal(sink.calls, []string{"account:brokerage", "transaction:credit", "transaction:debit"}) {
+		t.Fatalf("result = %#v, calls = %v", result, sink.calls)
+	}
+	credit, debit := sink.transactions[0], sink.transactions[1]
+	if credit.AmountMinorUnits != 2034700 || debit.AmountMinorUnits != -2602 || credit.Currency != "USD" ||
+		credit.ProviderItemID != "pi_1" || credit.ProviderAccountID != "brokerage" || credit.Date != "2026-11-27" || credit.Name != "MoneyLink" {
+		t.Fatalf("investment transactions = %#v", sink.transactions)
+	}
+}
+
+func TestPlaidProviderQueriesDateRangeByProduct(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		products     []string
+		wantIDs      []string
+		wantRequests []string
+	}{
+		{"legacy", nil, []string{"bank"}, []string{"bank"}},
+		{"investment", []string{"investments"}, []string{"brokerage"}, []string{"investments"}},
+		{"mixed", []string{"transactions", "investments"}, []string{"bank", "brokerage"}, []string{"bank", "investments"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &fakePlaidLinkTokenClient{
+				queriedTransactions:    []plaid.Transaction{{TransactionId: "bank"}},
+				investmentTransactions: []plaid.InvestmentTransaction{{InvestmentTransactionId: "brokerage"}},
+			}
+			provider := plaidProvider{client: client}
+			rows, err := provider.QueryTransactions(context.Background(), &ProviderItem{
+				EncryptedAccessToken: []byte("access-token"), Products: tc.products,
+			}, "2026-11-01", "2026-11-30")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids := make([]string, 0, len(rows))
+			for _, row := range rows {
+				ids = append(ids, row.ProviderTransactionID)
+			}
+			requests := make([]string, 0, len(client.dateRangeRequests))
+			for _, request := range client.dateRangeRequests {
+				requests = append(requests, request.product)
+				if request.accessToken != "access-token" || request.startDate != "2026-11-01" || request.endDate != "2026-11-30" {
+					t.Fatalf("request = %#v", request)
+				}
+			}
+			if !slices.Equal(ids, tc.wantIDs) || !slices.Equal(requests, tc.wantRequests) {
+				t.Fatalf("transaction IDs = %v, product requests = %v", ids, requests)
+			}
+		})
 	}
 }
 
@@ -370,7 +427,7 @@ func TestUpsertTransactionsFallsBackToSingleUpserts(t *testing.T) {
 	}
 }
 
-func TestPlaidProviderSyncFlushesEachPageWithBatchUpserts(t *testing.T) {
+func TestPlaidProviderMixedSyncPreservesBankCursor(t *testing.T) {
 	currency := nullablePlaidString("USD")
 	client := &fakePlaidLinkTokenClient{
 		transactionPages: []plaid.TransactionsSyncResponse{
@@ -390,6 +447,7 @@ func TestPlaidProviderSyncFlushesEachPageWithBatchUpserts(t *testing.T) {
 				HasMore:    false,
 			},
 		},
+		investmentTransactions: []plaid.InvestmentTransaction{{InvestmentTransactionId: "dividend", AccountId: "brokerage", Date: "2026-05-11", Amount: -20, IsoCurrencyCode: currency}},
 	}
 	provider := plaidProvider{
 		cfg:    config.ProviderConfig{Fields: map[string]string{"client_id": "client-id", "secret": "secret"}},
@@ -400,21 +458,23 @@ func TestPlaidProviderSyncFlushesEachPageWithBatchUpserts(t *testing.T) {
 	result, err := provider.Sync(context.Background(), &ProviderItem{
 		ID:                   "pi_1",
 		EncryptedAccessToken: []byte("access-token"),
+		Products:             []string{"transactions", "investments"},
 	}, sink)
 	if err != nil {
 		t.Fatalf("sync: %v", err)
 	}
 
-	if len(sink.batches) != 2 || len(sink.batches[0]) != 2 || len(sink.batches[1]) != 1 {
+	if len(sink.batches) != 3 || len(sink.batches[0]) != 2 || len(sink.batches[1]) != 1 || len(sink.batches[2]) != 1 {
 		t.Fatalf("batch sizes = %#v", sink.batches)
 	}
-	if sink.batches[0][0].ProviderTransactionID != "tx_added_1" || sink.batches[0][1].ProviderTransactionID != "tx_added_2" || sink.batches[1][0].ProviderTransactionID != "tx_modified" {
+	if sink.batches[0][0].ProviderTransactionID != "tx_added_1" || sink.batches[0][1].ProviderTransactionID != "tx_added_2" ||
+		sink.batches[1][0].ProviderTransactionID != "tx_modified" || sink.batches[2][0].ProviderTransactionID != "dividend" {
 		t.Fatalf("batches = %#v", sink.batches)
 	}
 	if len(client.transactionRequests) != 2 || client.transactionRequests[1].cursor != "cursor-1" {
 		t.Fatalf("transaction requests = %#v", client.transactionRequests)
 	}
-	if result.TransactionsAdded != 2 || result.TransactionsModified != 1 || result.NextTransactionCursor != "cursor-2" {
+	if result.TransactionsAdded != 3 || result.TransactionsModified != 1 || result.NextTransactionCursor != "cursor-2" {
 		t.Fatalf("result = %#v", result)
 	}
 }
@@ -524,24 +584,27 @@ func TestPlaidProviderQueryHoldingsRequiresAccessToken(t *testing.T) {
 }
 
 type fakePlaidLinkTokenClient struct {
-	request              plaid.LinkTokenCreateRequest
-	searchRequest        plaid.InstitutionsSearchRequest
-	linkToken            string
-	publicToken          string
-	exchangeResult       PlaidPublicTokenExchangeResult
-	item                 plaid.ItemWithConsentFields
-	itemAccessToken      string
-	institutions         []plaid.Institution
-	accountsAccessToken  string
-	accounts             []plaid.AccountBase
-	transactionRequests  []plaidTransactionRequest
-	transactionPages     []plaid.TransactionsSyncResponse
-	holdingsAccessToken  string
-	holdingsResponse     plaid.InvestmentsHoldingsGetResponse
-	holdingsErr          error
-	sandboxInstitutionID string
-	sandboxProducts      []plaid.Products
-	sandboxPublicToken   string
+	request                plaid.LinkTokenCreateRequest
+	searchRequest          plaid.InstitutionsSearchRequest
+	linkToken              string
+	publicToken            string
+	exchangeResult         PlaidPublicTokenExchangeResult
+	item                   plaid.ItemWithConsentFields
+	itemAccessToken        string
+	institutions           []plaid.Institution
+	accountsAccessToken    string
+	accounts               []plaid.AccountBase
+	transactionRequests    []plaidTransactionRequest
+	transactionPages       []plaid.TransactionsSyncResponse
+	queriedTransactions    []plaid.Transaction
+	investmentTransactions []plaid.InvestmentTransaction
+	dateRangeRequests      []plaidDateRangeRequest
+	holdingsAccessToken    string
+	holdingsResponse       plaid.InvestmentsHoldingsGetResponse
+	holdingsErr            error
+	sandboxInstitutionID   string
+	sandboxProducts        []plaid.Products
+	sandboxPublicToken     string
 }
 
 func (c *fakePlaidLinkTokenClient) CreateLinkToken(ctx context.Context, request *plaid.LinkTokenCreateRequest) (string, error) {
@@ -585,7 +648,13 @@ func (c *fakePlaidLinkTokenClient) SyncTransactions(ctx context.Context, accessT
 }
 
 func (c *fakePlaidLinkTokenClient) GetTransactions(ctx context.Context, accessToken, startDate, endDate string) ([]plaid.Transaction, error) {
-	return nil, nil
+	c.dateRangeRequests = append(c.dateRangeRequests, plaidDateRangeRequest{"bank", accessToken, startDate, endDate})
+	return c.queriedTransactions, nil
+}
+
+func (c *fakePlaidLinkTokenClient) GetInvestmentTransactions(ctx context.Context, accessToken, startDate, endDate string) ([]plaid.InvestmentTransaction, error) {
+	c.dateRangeRequests = append(c.dateRangeRequests, plaidDateRangeRequest{"investments", accessToken, startDate, endDate})
+	return c.investmentTransactions, nil
 }
 
 func (c *fakePlaidLinkTokenClient) GetHoldings(ctx context.Context, accessToken string) (plaid.InvestmentsHoldingsGetResponse, error) {
@@ -600,6 +669,10 @@ func (c *fakePlaidLinkTokenClient) GetLiabilities(ctx context.Context, accessTok
 type plaidTransactionRequest struct {
 	accessToken string
 	cursor      string
+}
+
+type plaidDateRangeRequest struct {
+	product, accessToken, startDate, endDate string
 }
 
 type recordingSyncSink struct {

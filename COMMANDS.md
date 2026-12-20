@@ -124,6 +124,8 @@ money recurring list --json
 
 Refresh data from linked financial providers.
 
+For Plaid items with Investments enabled, sync reads the rolling two-year window of available brokerage activity and upserts it by Plaid transaction ID. The reported added count includes brokerage rows processed again on repeat syncs. Date-range backfills also query brokerage activity for the requested dates.
+
 | Command | Usage | Description |
 |---------|-------|-------------|
 | `sync` | `money sync` | Sync all linked provider items |

@@ -2,10 +2,16 @@ package providers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
+
+	plaid "github.com/plaid/plaid-go/v49/legacy"
 )
 
 func TestPlaidClientUsesOfficialSDKAndDirectEnvironment(t *testing.T) {
@@ -60,6 +66,69 @@ func TestPlaidClientRejectsUnknownEnvironmentInsteadOfFallingBack(t *testing.T) 
 	})
 	if err == nil {
 		t.Fatal("expected unknown Plaid environment error")
+	}
+}
+
+func TestPlaidClientPaginatesInvestmentTransactions(t *testing.T) {
+	for _, stalled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stalled=%t", stalled), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request plaid.InvestmentsTransactionsGetRequest
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Error(err)
+					http.Error(w, "invalid body", http.StatusBadRequest)
+					return
+				}
+				if r.Method != http.MethodPost || r.URL.Path != "/investments/transactions/get" ||
+					request.AccessToken != "token" || request.StartDate != "2026-11-01" || request.EndDate != "2026-11-30" ||
+					request.Options == nil || request.Options.GetCount() != 500 {
+					t.Errorf("unexpected request: %s %s %#v", r.Method, r.URL.Path, request)
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				transactions := []plaid.InvestmentTransaction{}
+				switch request.Options.GetOffset() {
+				case 0:
+					transactions = append(transactions, plaid.InvestmentTransaction{InvestmentTransactionId: "first"})
+				case 1:
+					if !stalled {
+						transactions = append(transactions, plaid.InvestmentTransaction{InvestmentTransactionId: "second"})
+					}
+				default:
+					t.Errorf("unexpected offset: %d", request.Options.GetOffset())
+					http.Error(w, "unexpected offset", http.StatusBadRequest)
+					return
+				}
+				response := plaid.InvestmentsTransactionsGetResponse{InvestmentTransactions: transactions, TotalInvestmentTransactions: 2}
+				if err := json.NewEncoder(w).Encode(response); err != nil {
+					t.Error(err)
+				}
+			}))
+			t.Cleanup(server.Close)
+			client, err := NewPlaidClient(PlaidClientConfig{ClientID: "client-id", Secret: "secret"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			client.Configuration.Servers = plaid.ServerConfigurations{{URL: server.URL}}
+			transactions, err := client.GetInvestmentTransactions(context.Background(), "token", "2026-11-01", "2026-11-30")
+			if stalled {
+				if err == nil || len(transactions) != 0 {
+					t.Fatalf("incomplete history returned: %#v, err = %v", transactions, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids := make([]string, 0, len(transactions))
+			for _, transaction := range transactions {
+				ids = append(ids, transaction.InvestmentTransactionId)
+			}
+			if !slices.Equal(ids, []string{"first", "second"}) {
+				t.Fatalf("investment transaction IDs = %v", ids)
+			}
+		})
 	}
 }
 
