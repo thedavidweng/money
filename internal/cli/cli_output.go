@@ -5,24 +5,12 @@ import (
 	"io"
 	"strings"
 
-	"github.com/olekukonko/tablewriter"
-	"github.com/olekukonko/tablewriter/renderer"
-	"github.com/olekukonko/tablewriter/tw"
-
 	"github.com/thedavidweng/money/internal/contracts"
 	"github.com/thedavidweng/money/internal/core"
 )
 
 func renderTable(w io.Writer, headers []string, rows [][]string) {
-	table := tablewriter.NewTable(w, tablewriter.WithRenderer(renderer.NewBlueprint(tw.Rendition{
-		Borders: tw.Border{Left: tw.Off, Right: tw.Off, Top: tw.Off, Bottom: tw.Off},
-		Symbols: tw.NewSymbols(tw.StyleASCII),
-	})))
-	table.Header(headers)
-	for _, row := range rows {
-		_ = table.Append(row)
-	}
-	_ = table.Render()
+	renderTableModel(w, tableModel{headers: headers, rows: rows})
 }
 
 type renderOpt func(*contracts.Envelope)

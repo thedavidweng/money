@@ -8,7 +8,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/thedavidweng/money/internal/contracts"
 	"github.com/thedavidweng/money/internal/core"
 )
 
@@ -80,15 +79,8 @@ func newCreateManualCommand(ctx context.Context, state *runtimeState, stdout io.
 		Short:   "Create a local manual account",
 		Example: "  money accounts create-manual --name Savings --type depository --balance 5000.00 --currency USD --confirm\n  money accounts create-manual --name \"Credit Card\" --type credit --balance 500.00 --dry-run",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if state.json && !dryRun && !confirm {
-				return &cliError{
-					command:   "accounts.create_manual",
-					code:      "CONFIRMATION_REQUIRED",
-					message:   "JSON manual account writes require --dry-run or --confirm",
-					category:  contracts.CategoryValidation,
-					retryable: false,
-					exitCode:  7,
-				}
+			if err := requireWriteConfirmation(state, dryRun, confirm, "accounts.create_manual", "manual account"); err != nil {
+				return err
 			}
 			if strings.TrimSpace(name) == "" || strings.TrimSpace(accountType) == "" || strings.TrimSpace(balance) == "" || strings.TrimSpace(currency) == "" {
 				return fmt.Errorf("manual account requires --name, --type, --balance, and --currency")

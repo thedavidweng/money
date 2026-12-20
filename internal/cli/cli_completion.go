@@ -1,10 +1,13 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 
 	"github.com/spf13/cobra"
+
+	"github.com/thedavidweng/money/internal/store"
 )
 
 func newCompletionCommand(stdout io.Writer) *cobra.Command {
@@ -71,4 +74,83 @@ PowerShell:
 		},
 	}
 	return cmd
+}
+
+type idCompletionFunc func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective)
+
+func budgetIDCompletion(ctx context.Context, state *runtimeState) idCompletionFunc {
+	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		activeStore, err := requireStore(state)
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+		budgets, err := activeStore.ListBudgets(ctx)
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+		var ids []string
+		for i := range budgets {
+			b := &budgets[i]
+			ids = append(ids, b.ID+"\t"+b.Name)
+		}
+		return ids, cobra.ShellCompDirectiveNoFileComp
+	}
+}
+
+func budgetCategoryIDCompletion(ctx context.Context, state *runtimeState) idCompletionFunc {
+	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		activeStore, err := requireStore(state)
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+		budgets, err := activeStore.ListBudgets(ctx)
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+		var ids []string
+		for i := range budgets {
+			b := &budgets[i]
+			for j := range b.Categories {
+				bc := &b.Categories[j]
+				ids = append(ids, bc.ID+"\t"+bc.Name+" ("+b.Name+")")
+			}
+		}
+		return ids, cobra.ShellCompDirectiveNoFileComp
+	}
+}
+
+func ruleIDCompletion(ctx context.Context, state *runtimeState) idCompletionFunc {
+	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		activeStore, err := requireStore(state)
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+		rules, err := activeStore.ListRules(ctx)
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+		var ids []string
+		for i := range rules {
+			ids = append(ids, rules[i].ID+"\t"+rules[i].Name)
+		}
+		return ids, cobra.ShellCompDirectiveNoFileComp
+	}
+}
+
+func providerItemIDCompletion(ctx context.Context, state *runtimeState) idCompletionFunc {
+	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		activeStore, err := requireStore(state)
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+		items, err := activeStore.ListProviderItems(ctx, store.ProviderItemQuery{})
+		if err != nil {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+		var ids []string
+		for i := range items {
+			ids = append(ids, items[i].ID+"\t"+items[i].Provider+": "+items[i].InstitutionID)
+		}
+		return ids, cobra.ShellCompDirectiveNoFileComp
+	}
 }
