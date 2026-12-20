@@ -173,6 +173,33 @@ func TestPlaidProviderExchangeLinkTokenExchangesPublicTokenAndMapsLinkedItem(t *
 	}
 }
 
+func TestPlaidProviderExchangeLinkTokenStoresGrantedItemProducts(t *testing.T) {
+	granted := []plaid.Products{plaid.PRODUCTS_TRANSACTIONS, plaid.PRODUCTS_INVESTMENTS}
+	client := &fakePlaidLinkTokenClient{
+		exchangeResult: PlaidPublicTokenExchangeResult{AccessToken: "access-token", ItemID: "item_123"},
+		item:           plaid.ItemWithConsentFields{Products: &granted},
+	}
+	provider := plaidProvider{
+		cfg:    config.ProviderConfig{Fields: map[string]string{"client_id": "client-id", "secret": "secret", "products": "transactions"}},
+		client: client,
+	}
+
+	linked, err := provider.ExchangeLinkToken(context.Background(), &LinkSession{State: "state-123", Products: []string{"transactions"}}, &LinkCallback{
+		PublicToken: "public-token",
+		State:       "state-123",
+		Metadata:    LinkMetadata{Institution: LinkInstitutionMetadata{ID: "ins_123", Name: "Bank"}},
+	})
+	if err != nil {
+		t.Fatalf("exchange link token: %v", err)
+	}
+	if client.itemAccessToken != "access-token" {
+		t.Fatalf("item access token = %q", client.itemAccessToken)
+	}
+	if strings.Join(linked.ProviderItem.Products, ",") != "transactions,investments" {
+		t.Fatalf("products = %#v", linked.ProviderItem.Products)
+	}
+}
+
 func TestPlaidProviderCreateSandboxPublicToken(t *testing.T) {
 	client := &fakePlaidLinkTokenClient{sandboxPublicToken: "public-sandbox"}
 	provider := plaidProvider{
@@ -305,6 +332,26 @@ func TestPlaidProviderSyncFallsBackToSingleTransactionUpserts(t *testing.T) {
 	}
 	if result.AccountsSeen != 1 || result.TransactionsAdded != 1 || result.TransactionsModified != 1 || result.TransactionsRemoved != 1 || result.NextTransactionCursor != "cursor-next" {
 		t.Fatalf("result = %#v", result)
+	}
+}
+
+func TestPlaidProviderSyncSkipsTransactionsWithoutTransactionsProduct(t *testing.T) {
+	client := &fakePlaidLinkTokenClient{}
+	provider := plaidProvider{client: client}
+
+	result, err := provider.Sync(context.Background(), &ProviderItem{
+		ID:                   "pi_1",
+		EncryptedAccessToken: []byte("access-token"),
+		Products:             []string{"investments"},
+	}, &recordingSyncSink{})
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if len(client.transactionRequests) != 0 {
+		t.Fatalf("transaction requests = %#v", client.transactionRequests)
+	}
+	if result.NextTransactionCursor != "" {
+		t.Fatalf("next cursor = %q", result.NextTransactionCursor)
 	}
 }
 
@@ -448,6 +495,27 @@ func TestPlaidProviderQueryHoldingsMapsAccountsSecuritiesAndHoldings(t *testing.
 	}
 }
 
+func TestNormalizeInvestmentHoldingsFillsCurrencyAndRejectsUnknownReferences(t *testing.T) {
+	accounts := []FinancialAccount{{ProviderAccountID: "acc_1", Currency: "USD"}}
+	securities := []InvestmentSecurity{{SecurityID: "sec_1"}}
+	holdings := []InvestmentHolding{{AccountID: "acc_1", SecurityID: "sec_1"}}
+	if err := normalizeInvestmentHoldings(accounts, securities, holdings); err != nil {
+		t.Fatalf("normalize holdings: %v", err)
+	}
+	if holdings[0].Currency != "USD" {
+		t.Fatalf("currency = %q", holdings[0].Currency)
+	}
+
+	unknownAccount := []InvestmentHolding{{AccountID: "missing", SecurityID: "sec_1"}}
+	if err := normalizeInvestmentHoldings(accounts, securities, unknownAccount); err == nil {
+		t.Fatal("expected unknown account error")
+	}
+	unknownSecurity := []InvestmentHolding{{AccountID: "acc_1", SecurityID: "missing"}}
+	if err := normalizeInvestmentHoldings(accounts, securities, unknownSecurity); err == nil {
+		t.Fatal("expected unknown security error")
+	}
+}
+
 func TestPlaidProviderQueryHoldingsRequiresAccessToken(t *testing.T) {
 	provider := plaidProvider{client: &fakePlaidLinkTokenClient{}}
 	if _, err := provider.QueryHoldings(context.Background(), &ProviderItem{ID: "plaid:item_1"}); err == nil {
@@ -461,6 +529,8 @@ type fakePlaidLinkTokenClient struct {
 	linkToken            string
 	publicToken          string
 	exchangeResult       PlaidPublicTokenExchangeResult
+	item                 plaid.ItemWithConsentFields
+	itemAccessToken      string
 	institutions         []plaid.Institution
 	accountsAccessToken  string
 	accounts             []plaid.AccountBase
@@ -488,6 +558,11 @@ func (c *fakePlaidLinkTokenClient) CreateSandboxPublicToken(ctx context.Context,
 func (c *fakePlaidLinkTokenClient) ExchangePublicToken(ctx context.Context, publicToken string) (PlaidPublicTokenExchangeResult, error) {
 	c.publicToken = publicToken
 	return c.exchangeResult, nil
+}
+
+func (c *fakePlaidLinkTokenClient) GetItem(ctx context.Context, accessToken string) (plaid.ItemWithConsentFields, error) {
+	c.itemAccessToken = accessToken
+	return c.item, nil
 }
 
 func (c *fakePlaidLinkTokenClient) SearchInstitutions(ctx context.Context, request *plaid.InstitutionsSearchRequest) ([]plaid.Institution, error) {

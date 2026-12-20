@@ -3,6 +3,7 @@ package providers
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	plaid "github.com/plaid/plaid-go/v49/legacy"
@@ -14,6 +15,7 @@ type plaidClient interface {
 	CreateLinkToken(ctx context.Context, request *plaid.LinkTokenCreateRequest) (string, error)
 	CreateSandboxPublicToken(ctx context.Context, institutionID string, products []plaid.Products) (string, error)
 	ExchangePublicToken(ctx context.Context, publicToken string) (PlaidPublicTokenExchangeResult, error)
+	GetItem(ctx context.Context, accessToken string) (plaid.ItemWithConsentFields, error)
 	SearchInstitutions(ctx context.Context, request *plaid.InstitutionsSearchRequest) ([]plaid.Institution, error)
 	GetAccounts(ctx context.Context, accessToken string) ([]plaid.AccountBase, error)
 	SyncTransactions(ctx context.Context, accessToken, cursor string) (plaid.TransactionsSyncResponse, error)
@@ -111,12 +113,13 @@ func (p plaidProvider) CreateLinkSession(ctx context.Context, request *LinkReque
 	if err != nil {
 		return LinkSession{}, err
 	}
+	products := linkProductsOrConfig(request.Products, p.cfg, "products")
 	linkTokenRequest, err := BuildPlaidLinkTokenCreateRequest(&PlaidLinkTokenRequestConfig{
 		ClientName:                  "money",
 		Language:                    "en",
 		ClientUserID:                request.State,
-		Products:                    providerListField(p.cfg, "products"),
-		CountryCodes:                providerListField(p.cfg, "country_codes"),
+		Products:                    products,
+		CountryCodes:                linkProductsOrConfig(request.CountryCodes, p.cfg, "country_codes"),
 		RedirectURI:                 request.RedirectURI,
 		InstitutionID:               request.Institution.ProviderInstitutionID,
 		AdditionalConsentedProducts: linkProductsOrConfig(request.AdditionalConsentedProducts, p.cfg, "additional_consented_products"),
@@ -130,7 +133,7 @@ func (p plaidProvider) CreateLinkSession(ctx context.Context, request *LinkReque
 	if err != nil {
 		return LinkSession{}, err
 	}
-	return LinkSession{Provider: "plaid", LinkToken: linkToken, State: request.State}, nil
+	return LinkSession{Provider: "plaid", LinkToken: linkToken, State: request.State, Products: products}, nil
 }
 
 func (p plaidProvider) CreateSandboxPublicToken(ctx context.Context, request SandboxPublicTokenRequest) (string, error) {
@@ -166,6 +169,10 @@ func (p plaidProvider) ExchangeLinkToken(ctx context.Context, session *LinkSessi
 	if err != nil {
 		return LinkedItem{}, err
 	}
+	plaidItem, err := client.GetItem(ctx, exchanged.AccessToken)
+	if err != nil {
+		return LinkedItem{}, err
+	}
 	institutionID := providerScopedID("plaid", callback.Metadata.Institution.ID)
 	return LinkedItem{
 		Institution: Institution{
@@ -182,7 +189,7 @@ func (p plaidProvider) ExchangeLinkToken(ctx context.Context, session *LinkSessi
 			EncryptedAccessToken:   []byte(exchanged.AccessToken),
 			ExternalUserID:         session.State,
 			Status:                 "active",
-			Products:               linkProductsOrConfig(session.Products, p.cfg, "products"),
+			Products:               plaidItemProductNames(&plaidItem, linkProductsOrConfig(session.Products, p.cfg, "products")),
 		},
 	}, nil
 }
@@ -235,6 +242,9 @@ func (p plaidProvider) QueryHoldings(ctx context.Context, item *ProviderItem) (I
 	for i := range plaidHoldings {
 		holdings = append(holdings, mapPlaidSDKHolding(&plaidHoldings[i]))
 	}
+	if err := normalizeInvestmentHoldings(accounts, securities, holdings); err != nil {
+		return InvestmentHoldings{}, err
+	}
 	return InvestmentHoldings{
 		Accounts:   accounts,
 		Holdings:   holdings,
@@ -262,6 +272,9 @@ func (p plaidProvider) Sync(ctx context.Context, item *ProviderItem, sink SyncSi
 			return SyncResult{}, err
 		}
 		result.AccountsSeen++
+	}
+	if len(item.Products) > 0 && !slices.Contains(item.Products, "transactions") {
+		return result, nil
 	}
 
 	cursor := item.TransactionCursor
@@ -331,6 +344,33 @@ func linkProductsOrConfig(requestValues []string, cfg config.ProviderConfig, nam
 		return requestValues
 	}
 	return providerListField(cfg, name)
+}
+
+func plaidItemProductNames(item *plaid.ItemWithConsentFields, fallback []string) []string {
+	var products []plaid.Products
+	if item != nil {
+		if item.Products != nil {
+			products = *item.Products
+		} else {
+			products = item.BilledProducts
+		}
+	}
+	if len(products) == 0 {
+		return append([]string(nil), fallback...)
+	}
+	names := make([]string, 0, len(products))
+	seen := map[string]bool{}
+	for _, product := range products {
+		name := string(product)
+		if name != "" && !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return append([]string(nil), fallback...)
+	}
+	return names
 }
 
 func providerScopedID(provider, externalID string) string {

@@ -92,6 +92,15 @@ func (c PlaidClient) ExchangePublicToken(ctx context.Context, publicToken string
 	}, nil
 }
 
+func (c PlaidClient) GetItem(ctx context.Context, accessToken string) (plaid.ItemWithConsentFields, error) {
+	request := plaid.NewItemGetRequest(accessToken)
+	response, httpResponse, err := c.APIClient.PlaidApi.ItemGet(ctx).ItemGetRequest(*request).Execute()
+	if err != nil {
+		return plaid.ItemWithConsentFields{}, wrapPlaidError(httpResponse, err)
+	}
+	return response.GetItem(), nil
+}
+
 func (c PlaidClient) SearchInstitutions(ctx context.Context, request *plaid.InstitutionsSearchRequest) ([]plaid.Institution, error) {
 	response, httpResponse, err := c.APIClient.PlaidApi.InstitutionsSearch(ctx).InstitutionsSearchRequest(*request).Execute()
 	if err != nil {

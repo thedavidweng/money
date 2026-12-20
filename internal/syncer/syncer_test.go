@@ -153,6 +153,61 @@ func TestSyncPartialFailureCoversPlaidAndBridgeItems(t *testing.T) {
 	}
 }
 
+func TestSyncHoldingsUpsertsResponseAccountsBeforeHoldings(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.OpenEncrypted(ctx, t.TempDir()+"/money.db", []byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	if err := db.StoreLinkedProviderItem(ctx, &store.LinkedProviderItem{
+		Institution: store.LinkedInstitution{ID: "inst_inv", Name: "Brokerage", Provider: "plaid", ProviderInstitutionID: "ins_inv"},
+		Item: store.LinkedItem{
+			ID:                     "pi_inv",
+			Provider:               "plaid",
+			InstitutionID:          "inst_inv",
+			ProviderExternalItemID: "item_inv",
+			EncryptedAccessToken:   []byte("token"),
+			Status:                 "active",
+			Products:               []string{"investments"},
+		},
+	}); err != nil {
+		t.Fatalf("store linked item: %v", err)
+	}
+	provider := &fakeSyncProvider{
+		result: providers.SyncResult{Provider: "plaid"},
+		holdings: providers.InvestmentHoldings{
+			Accounts: []providers.FinancialAccount{{
+				ProviderItemID: "pi_inv", ProviderAccountID: "acc_inv", Name: "Brokerage", Type: "investment", Currency: "USD",
+			}},
+			Securities: []providers.InvestmentSecurity{{SecurityID: "sec_vti", Name: "VTI", Currency: "USD"}},
+			Holdings:   []providers.InvestmentHolding{{AccountID: "acc_inv", SecurityID: "sec_vti", Quantity: 1, InstitutionPrice: 100, InstitutionValue: 100, Currency: "USD"}},
+		},
+	}
+
+	result, err := Sync(ctx, db, fakeRegistry{provider: provider}, Options{Provider: "plaid"})
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if len(result.Items) != 1 || result.Items[0].Status != "ok" {
+		t.Fatalf("result = %#v", result)
+	}
+	holdings, err := db.ListHoldings(ctx)
+	if err != nil {
+		t.Fatalf("list holdings: %v", err)
+	}
+	if len(holdings) != 1 || holdings[0].SecurityID != "sec_vti" {
+		t.Fatalf("holdings = %#v", holdings)
+	}
+	accounts, err := db.ListAccounts(ctx)
+	if err != nil {
+		t.Fatalf("list accounts: %v", err)
+	}
+	if len(accounts) != 1 {
+		t.Fatalf("accounts = %#v", accounts)
+	}
+}
+
 func TestSyncBackfillUsesBatchUpsertWhenAvailable(t *testing.T) {
 	ctx := context.Background()
 	db, err := store.OpenEncrypted(ctx, t.TempDir()+"/money.db", []byte("0123456789abcdef0123456789abcdef"))
@@ -287,6 +342,7 @@ type fakeSyncProvider struct {
 	result     providers.SyncResult
 	failByItem map[string]error
 	backfill   []providers.Transaction
+	holdings   providers.InvestmentHoldings
 }
 
 func (p *fakeSyncProvider) Name() string {
@@ -322,4 +378,8 @@ func (p *fakeSyncProvider) Sync(ctx context.Context, item *providers.ProviderIte
 
 func (p *fakeSyncProvider) QueryTransactions(ctx context.Context, item *providers.ProviderItem, startDate, endDate string) ([]providers.Transaction, error) {
 	return p.backfill, nil
+}
+
+func (p *fakeSyncProvider) QueryHoldings(ctx context.Context, item *providers.ProviderItem) (providers.InvestmentHoldings, error) {
+	return p.holdings, nil
 }

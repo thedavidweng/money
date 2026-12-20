@@ -134,6 +134,11 @@ func syncOne(ctx context.Context, target store.Store, registry Registry, linked 
 			classified := providers.ClassifyProviderError(linked.Provider, err)
 			return failItem(ctx, target, &itemResult, started, classified.Code, "holdings sync failed: "+classified.Message)
 		}
+		for i := range holdings.Accounts {
+			if err := target.UpsertAccount(ctx, &holdings.Accounts[i]); err != nil {
+				return failItem(ctx, target, &itemResult, started, "HOLDING_ACCOUNT_UPSERT_FAILED", err.Error())
+			}
+		}
 		if err := target.ClearHoldings(ctx, linked.ID); err != nil {
 			return failItem(ctx, target, &itemResult, started, "CLEAR_HOLDINGS_FAILED", err.Error())
 		}

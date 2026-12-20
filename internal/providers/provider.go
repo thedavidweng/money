@@ -5,6 +5,7 @@ package providers
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/thedavidweng/money/internal/core"
 )
@@ -57,6 +58,47 @@ type InvestmentHoldings struct {
 	Accounts   []FinancialAccount   `json:"accounts"`
 	Holdings   []InvestmentHolding  `json:"holdings"`
 	Securities []InvestmentSecurity `json:"securities"`
+}
+
+func normalizeInvestmentHoldings(accounts []FinancialAccount, securities []InvestmentSecurity, holdings []InvestmentHolding) error {
+	accountCurrencies := map[string]string{}
+	for i := range accounts {
+		account := &accounts[i]
+		if account.ProviderAccountID == "" {
+			return fmt.Errorf("investment holdings response contains an account without a provider account ID")
+		}
+		if account.Currency == "" {
+			return fmt.Errorf("investment account %q is missing a currency", account.ProviderAccountID)
+		}
+		accountCurrencies[account.ProviderAccountID] = account.Currency
+	}
+	securityCurrencies := map[string]string{}
+	for i := range securities {
+		security := &securities[i]
+		if security.SecurityID == "" {
+			return fmt.Errorf("investment holdings response contains a security without a security ID")
+		}
+		securityCurrencies[security.SecurityID] = security.Currency
+	}
+	for i := range holdings {
+		holding := &holdings[i]
+		accountCurrency, ok := accountCurrencies[holding.AccountID]
+		if holding.AccountID == "" || !ok {
+			return fmt.Errorf("investment holding references unknown account %q", holding.AccountID)
+		}
+		if holding.SecurityID != "" {
+			if _, ok := securityCurrencies[holding.SecurityID]; !ok {
+				return fmt.Errorf("investment holding references unknown security %q", holding.SecurityID)
+			}
+		}
+		if holding.Currency == "" {
+			holding.Currency = securityCurrencies[holding.SecurityID]
+		}
+		if holding.Currency == "" {
+			holding.Currency = accountCurrency
+		}
+	}
+	return nil
 }
 
 type Liabilities struct {
