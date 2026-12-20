@@ -20,12 +20,16 @@ func syncItemsParallel(ctx context.Context, target store.Store, registry Registr
 	}
 	if workers <= 1 {
 		for i := range items {
-			results[i] = syncOne(ctx, target, registry, &items[i], startDate, endDate)
+			results[i] = syncOne(ctx, target, registry, &items[i], startDate, endDate, nil)
 		}
 		return results
 	}
 
 	semaphore := make(chan struct{}, workers)
+	turns := make([]chan struct{}, len(items))
+	for i := range turns {
+		turns[i] = make(chan struct{})
+	}
 	var wg sync.WaitGroup
 	for i := range items {
 		wg.Add(1)
@@ -33,9 +37,22 @@ func syncItemsParallel(ctx context.Context, target store.Store, registry Registr
 			defer wg.Done()
 			semaphore <- struct{}{}
 			defer func() { <-semaphore }()
-			results[index] = syncOne(ctx, target, registry, &items[index], startDate, endDate)
+			gate := &securityWriteGate{done: turns[index]}
+			if index > 0 {
+				gate.wait = turns[index-1]
+			}
+			results[index] = syncOne(ctx, target, registry, &items[index], startDate, endDate, gate)
 		}(i)
 	}
 	wg.Wait()
 	return results
+}
+
+// securityWriteGate serializes writes to the shared securities table in input
+// order across concurrent item syncs. Securities are keyed globally rather than
+// per item, so concurrent last-writer-wins upserts would otherwise apply in
+// completion order and identical syncs could persist different prices.
+type securityWriteGate struct {
+	wait <-chan struct{}
+	done chan struct{}
 }

@@ -78,7 +78,10 @@ func Sync(ctx context.Context, target store.Store, registry Registry, options Op
 	return result, nil
 }
 
-func syncOne(ctx context.Context, target store.Store, registry Registry, linked *store.LinkedItem, startDate, endDate string) ItemResult {
+func syncOne(ctx context.Context, target store.Store, registry Registry, linked *store.LinkedItem, startDate, endDate string, gate *securityWriteGate) ItemResult {
+	if gate != nil {
+		defer close(gate.done)
+	}
 	started := time.Now().UTC().Format(time.RFC3339)
 	itemResult := ItemResult{Provider: linked.Provider, ProviderItemID: linked.ID, Status: "ok"}
 	provider, ok := registry.Get(linked.Provider)
@@ -167,6 +170,9 @@ func syncOne(ctx context.Context, target store.Store, registry Registry, linked 
 		}
 		if err := target.ClearHoldings(ctx, linked.ID); err != nil {
 			return failItem(ctx, target, &itemResult, started, "CLEAR_HOLDINGS_FAILED", err.Error())
+		}
+		if gate != nil && gate.wait != nil {
+			<-gate.wait
 		}
 		for i := range holdings.Securities {
 			if err := target.UpsertSecurity(ctx, &holdings.Securities[i]); err != nil {
