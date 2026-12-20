@@ -413,7 +413,7 @@ func TestPlaidProviderQueryHoldingsMapsAccountsSecuritiesAndHoldings(t *testing.
 	client := &fakePlaidLinkTokenClient{holdingsResponse: resp}
 	provider := plaidProvider{client: client}
 
-	got, err := provider.QueryHoldings(context.Background(), ProviderItem{
+	got, err := provider.QueryHoldings(context.Background(), &ProviderItem{
 		ID:                   "plaid:item_1",
 		EncryptedAccessToken: []byte("access-token"),
 	})
@@ -450,7 +450,7 @@ func TestPlaidProviderQueryHoldingsMapsAccountsSecuritiesAndHoldings(t *testing.
 
 func TestPlaidProviderQueryHoldingsRequiresAccessToken(t *testing.T) {
 	provider := plaidProvider{client: &fakePlaidLinkTokenClient{}}
-	if _, err := provider.QueryHoldings(context.Background(), ProviderItem{ID: "plaid:item_1"}); err == nil {
+	if _, err := provider.QueryHoldings(context.Background(), &ProviderItem{ID: "plaid:item_1"}); err == nil {
 		t.Fatal("expected error when access token is missing")
 	}
 }

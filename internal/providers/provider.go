@@ -44,7 +44,7 @@ type TransactionQuerier interface {
 // HoldingQuerier is an optional interface for providers that support
 // querying investment holdings.
 type HoldingQuerier interface {
-	QueryHoldings(ctx context.Context, item ProviderItem) (InvestmentHoldings, error)
+	QueryHoldings(ctx context.Context, item *ProviderItem) (InvestmentHoldings, error)
 }
 
 // LiabilityQuerier is an optional interface for providers that support

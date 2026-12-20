@@ -129,7 +129,7 @@ func syncOne(ctx context.Context, target store.Store, registry Registry, linked 
 
 	// Sync investment holdings if provider supports them and the item has the product.
 	if holder, ok := provider.(providers.HoldingQuerier); ok && hasProduct(linked.Products, "investments") {
-		holdings, err := holder.QueryHoldings(ctx, providerItem)
+		holdings, err := holder.QueryHoldings(ctx, &providerItem)
 		if err != nil {
 			classified := providers.ClassifyProviderError(linked.Provider, err)
 			return failItem(ctx, target, &itemResult, started, classified.Code, "holdings sync failed: "+classified.Message)

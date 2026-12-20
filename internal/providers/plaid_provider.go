@@ -207,7 +207,7 @@ func (p plaidProvider) QueryTransactions(ctx context.Context, item *ProviderItem
 	return transactions, nil
 }
 
-func (p plaidProvider) QueryHoldings(ctx context.Context, item ProviderItem) (InvestmentHoldings, error) {
+func (p plaidProvider) QueryHoldings(ctx context.Context, item *ProviderItem) (InvestmentHoldings, error) {
 	client, err := p.plaidClient()
 	if err != nil {
 		return InvestmentHoldings{}, err
