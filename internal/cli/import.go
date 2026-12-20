@@ -30,15 +30,8 @@ func newImportCommand(ctx context.Context, state *runtimeState, stdout io.Writer
 			Short: "Import accounts and transactions from " + sourceName,
 			Args:  cobra.ExactArgs(1),
 			RunE: func(cmd *cobra.Command, args []string) error {
-				if state.json && !dryRun && !confirm {
-					return &cliError{
-						command:   "import." + sourceName,
-						code:      "CONFIRMATION_REQUIRED",
-						message:   "JSON import writes require --dry-run or --confirm",
-						category:  contracts.CategoryValidation,
-						retryable: false,
-						exitCode:  7,
-					}
+				if err := requireWriteConfirmation(state, dryRun, confirm, "import."+sourceName, "import"); err != nil {
+					return err
 				}
 				if batchID == "" {
 					batchID = time.Now().UTC().Format("20060102T150405Z")

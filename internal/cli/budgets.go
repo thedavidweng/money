@@ -8,7 +8,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/thedavidweng/money/internal/contracts"
 	"github.com/thedavidweng/money/internal/core"
 )
 
@@ -71,15 +70,8 @@ func newBudgetsCreateCommand(ctx context.Context, state *runtimeState, stdout io
 		Short:   "Create a budget",
 		Example: "  money budgets create --name Groceries --period monthly --start-date 2024-01-01 --end-date 2024-12-31 --confirm\n  money budgets create --name Rent --period yearly --start-date 2024-01-01 --end-date 2024-12-31 --dry-run",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if state.json && !dryRun && !confirm {
-				return &cliError{
-					command:   "budgets.create",
-					code:      "CONFIRMATION_REQUIRED",
-					message:   "JSON budget writes require --dry-run or --confirm",
-					category:  contracts.CategoryValidation,
-					retryable: false,
-					exitCode:  7,
-				}
+			if err := requireWriteConfirmation(state, dryRun, confirm, "budgets.create", "budget"); err != nil {
+				return err
 			}
 			if name == "" || startDate == "" || endDate == "" {
 				return fmt.Errorf("budget requires --name, --start-date, and --end-date")
@@ -127,25 +119,10 @@ func newBudgetsCreateCommand(ctx context.Context, state *runtimeState, stdout io
 
 func newBudgetsGetCommand(ctx context.Context, state *runtimeState, stdout io.Writer) *cobra.Command {
 	return &cobra.Command{
-		Use:   "get <id>",
-		Short: "Get a budget with its categories",
-		Args:  cobra.ExactArgs(1),
-		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-			activeStore, err := requireStore(state)
-			if err != nil {
-				return nil, cobra.ShellCompDirectiveNoFileComp
-			}
-			budgets, err := activeStore.ListBudgets(ctx)
-			if err != nil {
-				return nil, cobra.ShellCompDirectiveNoFileComp
-			}
-			var ids []string
-			for i := range budgets {
-				b := &budgets[i]
-				ids = append(ids, b.ID+"\t"+b.Name)
-			}
-			return ids, cobra.ShellCompDirectiveNoFileComp
-		},
+		Use:               "get <id>",
+		Short:             "Get a budget with its categories",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: budgetIDCompletion(ctx, state),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			activeStore, err := requireStore(state)
 			if err != nil {
@@ -180,25 +157,10 @@ func newBudgetsGetCommand(ctx context.Context, state *runtimeState, stdout io.Wr
 
 func newBudgetsDeleteCommand(ctx context.Context, state *runtimeState, stdout io.Writer) *cobra.Command {
 	return &cobra.Command{
-		Use:   "delete <id>",
-		Short: "Delete a budget",
-		Args:  cobra.ExactArgs(1),
-		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-			activeStore, err := requireStore(state)
-			if err != nil {
-				return nil, cobra.ShellCompDirectiveNoFileComp
-			}
-			budgets, err := activeStore.ListBudgets(ctx)
-			if err != nil {
-				return nil, cobra.ShellCompDirectiveNoFileComp
-			}
-			var ids []string
-			for i := range budgets {
-				b := &budgets[i]
-				ids = append(ids, b.ID+"\t"+b.Name)
-			}
-			return ids, cobra.ShellCompDirectiveNoFileComp
-		},
+		Use:               "delete <id>",
+		Short:             "Delete a budget",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: budgetIDCompletion(ctx, state),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			activeStore, err := requireStore(state)
 			if err != nil {
@@ -234,15 +196,8 @@ func newBudgetCategoriesCreateCommand(ctx context.Context, state *runtimeState, 
 		Short:   "Create a budget category",
 		Example: "  money budgets categories create --budget-id <id> --name Groceries --limit 50000 --confirm\n  money budgets categories create --budget-id <id> --name Dining --limit 30000 --currency USD --dry-run",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if state.json && !dryRun && !confirm {
-				return &cliError{
-					command:   "budgets.categories.create",
-					code:      "CONFIRMATION_REQUIRED",
-					message:   "JSON budget category writes require --dry-run or --confirm",
-					category:  contracts.CategoryValidation,
-					retryable: false,
-					exitCode:  7,
-				}
+			if err := requireWriteConfirmation(state, dryRun, confirm, "budgets.categories.create", "budget category"); err != nil {
+				return err
 			}
 			if budgetID == "" || name == "" || limitMinor <= 0 {
 				return fmt.Errorf("budget category requires --budget-id, --name, and --limit")
@@ -287,28 +242,10 @@ func newBudgetCategoriesCreateCommand(ctx context.Context, state *runtimeState, 
 
 func newBudgetCategoriesDeleteCommand(ctx context.Context, state *runtimeState, stdout io.Writer) *cobra.Command {
 	return &cobra.Command{
-		Use:   "delete <id>",
-		Short: "Delete a budget category",
-		Args:  cobra.ExactArgs(1),
-		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-			activeStore, err := requireStore(state)
-			if err != nil {
-				return nil, cobra.ShellCompDirectiveNoFileComp
-			}
-			budgets, err := activeStore.ListBudgets(ctx)
-			if err != nil {
-				return nil, cobra.ShellCompDirectiveNoFileComp
-			}
-			var ids []string
-			for i := range budgets {
-				b := &budgets[i]
-				for j := range b.Categories {
-					bc := &b.Categories[j]
-					ids = append(ids, bc.ID+"\t"+bc.Name+" ("+b.Name+")")
-				}
-			}
-			return ids, cobra.ShellCompDirectiveNoFileComp
-		},
+		Use:               "delete <id>",
+		Short:             "Delete a budget category",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: budgetCategoryIDCompletion(ctx, state),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			activeStore, err := requireStore(state)
 			if err != nil {

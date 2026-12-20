@@ -7,7 +7,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/thedavidweng/money/internal/contracts"
 	"github.com/thedavidweng/money/internal/core"
 )
 
@@ -60,15 +59,8 @@ func newRulesCreateCommand(ctx context.Context, state *runtimeState, stdout io.W
 		Short:   "Create a rule",
 		Example: "  money rules create --name \"Mark Uber\" --condition-field merchant_name --condition-op contains --condition-value uber --action-type set_category --action-value transport --confirm\n  money rules create --name \"Add note\" --condition-field name --condition-op equals --condition-value \"Starbucks\" --action-type set_note --action-value \"coffee\" --dry-run",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if state.json && !dryRun && !confirm {
-				return &cliError{
-					command:   "rules.create",
-					code:      "CONFIRMATION_REQUIRED",
-					message:   "JSON rule writes require --dry-run or --confirm",
-					category:  contracts.CategoryValidation,
-					retryable: false,
-					exitCode:  7,
-				}
+			if err := requireWriteConfirmation(state, dryRun, confirm, "rules.create", "rule"); err != nil {
+				return err
 			}
 			if name == "" || conditionField == "" || conditionOp == "" || conditionValue == "" || actionType == "" || actionValue == "" {
 				return fmt.Errorf("rule requires --name, --condition-field, --condition-op, --condition-value, --action-type, and --action-value")
@@ -125,24 +117,10 @@ func newRulesCreateCommand(ctx context.Context, state *runtimeState, stdout io.W
 
 func newRulesDeleteCommand(ctx context.Context, state *runtimeState, stdout io.Writer) *cobra.Command {
 	return &cobra.Command{
-		Use:   "delete <id>",
-		Short: "Delete a rule",
-		Args:  cobra.ExactArgs(1),
-		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-			activeStore, err := requireStore(state)
-			if err != nil {
-				return nil, cobra.ShellCompDirectiveNoFileComp
-			}
-			rules, err := activeStore.ListRules(ctx)
-			if err != nil {
-				return nil, cobra.ShellCompDirectiveNoFileComp
-			}
-			var ids []string
-			for i := range rules {
-				ids = append(ids, rules[i].ID+"\t"+rules[i].Name)
-			}
-			return ids, cobra.ShellCompDirectiveNoFileComp
-		},
+		Use:               "delete <id>",
+		Short:             "Delete a rule",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: ruleIDCompletion(ctx, state),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			activeStore, err := requireStore(state)
 			if err != nil {

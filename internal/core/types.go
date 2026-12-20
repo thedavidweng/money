@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/base32"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -17,12 +18,54 @@ type Money struct {
 }
 
 func FormatMinorUnits(minorUnits int64, currency string) string {
-	sign := ""
-	if minorUnits < 0 {
-		sign = "-"
+	if minorUnits == math.MinInt64 {
+		return formatMinorUnitsSlow(minorUnits)
+	}
+	negative := minorUnits < 0
+	u := uint64(minorUnits)
+	if negative {
+		u = uint64(-minorUnits)
+	}
+	var arr [24]byte
+	buf := arr[:0]
+	if negative {
+		buf = append(buf, '-')
+	}
+	var dig [20]byte
+	db := strconv.AppendUint(dig[:0], u, 10)
+	switch len(db) {
+	case 1:
+		buf = append(buf, '0', '.', '0', db[0])
+	case 2:
+		buf = append(buf, '0', '.', db[0], db[1])
+	default:
+		whole := len(db) - 2
+		buf = append(buf, db[:whole]...)
+		buf = append(buf, '.')
+		buf = append(buf, db[whole:]...)
+	}
+	return string(buf)
+}
+
+func formatMinorUnitsSlow(minorUnits int64) string {
+	negative := minorUnits < 0
+	if negative {
 		minorUnits = -minorUnits
 	}
-	return fmt.Sprintf("%s%d.%02d", sign, minorUnits/100, minorUnits%100)
+	whole := minorUnits / 100
+	frac := minorUnits % 100
+	var arr [24]byte
+	buf := arr[:0]
+	if negative {
+		buf = append(buf, '-')
+	}
+	buf = strconv.AppendInt(buf, whole, 10)
+	buf = append(buf, '.')
+	if frac >= 0 && frac < 10 {
+		buf = append(buf, '0')
+	}
+	buf = strconv.AppendInt(buf, frac, 10)
+	return string(buf)
 }
 
 func ParseUnsignedDecimalMinorUnits(input string) (int64, error) {

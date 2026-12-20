@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -294,14 +295,23 @@ func isTerminal(f *os.File) bool {
 	return term.IsTerminal(int(f.Fd()))
 }
 
+var colorCapByWriter sync.Map
+
 func supportsColor(w io.Writer) bool {
 	if noColorForced {
 		return false
 	}
-	if f, ok := w.(*os.File); ok {
-		return term.IsTerminal(int(f.Fd()))
+	if cached, ok := colorCapByWriter.Load(w); ok {
+		if supported, isBool := cached.(bool); isBool {
+			return supported
+		}
 	}
-	return false
+	supported := false
+	if f, ok := w.(*os.File); ok {
+		supported = term.IsTerminal(int(f.Fd()))
+	}
+	colorCapByWriter.Store(w, supported)
+	return supported
 }
 
 func colorAmount(w io.Writer, amount string) string {

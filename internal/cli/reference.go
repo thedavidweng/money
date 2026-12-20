@@ -135,24 +135,10 @@ func newItemsCommand(ctx context.Context, state *runtimeState, stdout io.Writer)
 		},
 	})
 	cmd.AddCommand(&cobra.Command{
-		Use:   "get <id>",
-		Short: "Get a linked provider item",
-		Args:  cobra.ExactArgs(1),
-		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-			activeStore, err := requireStore(state)
-			if err != nil {
-				return nil, cobra.ShellCompDirectiveNoFileComp
-			}
-			items, err := activeStore.ListProviderItems(ctx, store.ProviderItemQuery{})
-			if err != nil {
-				return nil, cobra.ShellCompDirectiveNoFileComp
-			}
-			var ids []string
-			for i := range items {
-				ids = append(ids, items[i].ID+"\t"+items[i].Provider+": "+items[i].InstitutionID)
-			}
-			return ids, cobra.ShellCompDirectiveNoFileComp
-		},
+		Use:               "get <id>",
+		Short:             "Get a linked provider item",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: providerItemIDCompletion(ctx, state),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			activeStore, err := requireStore(state)
 			if err != nil {
@@ -177,19 +163,7 @@ func newItemsCommand(ctx context.Context, state *runtimeState, stdout io.Writer)
 		Args:  cobra.ExactArgs(2),
 		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 			if len(args) == 0 {
-				activeStore, err := requireStore(state)
-				if err != nil {
-					return nil, cobra.ShellCompDirectiveNoFileComp
-				}
-				items, err := activeStore.ListProviderItems(ctx, store.ProviderItemQuery{})
-				if err != nil {
-					return nil, cobra.ShellCompDirectiveNoFileComp
-				}
-				var ids []string
-				for i := range items {
-					ids = append(ids, items[i].ID+"\t"+items[i].Provider+": "+items[i].InstitutionID)
-				}
-				return ids, cobra.ShellCompDirectiveNoFileComp
+				return providerItemIDCompletion(ctx, state)(cmd, args, toComplete)
 			}
 			return nil, cobra.ShellCompDirectiveNoFileComp
 		},
@@ -208,24 +182,10 @@ func newItemsCommand(ctx context.Context, state *runtimeState, stdout io.Writer)
 	}
 	cmd.AddCommand(renameCmd)
 	cmd.AddCommand(&cobra.Command{
-		Use:   "remove <id>",
-		Short: "Remove a linked provider item",
-		Args:  cobra.ExactArgs(1),
-		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-			activeStore, err := requireStore(state)
-			if err != nil {
-				return nil, cobra.ShellCompDirectiveNoFileComp
-			}
-			items, err := activeStore.ListProviderItems(ctx, store.ProviderItemQuery{})
-			if err != nil {
-				return nil, cobra.ShellCompDirectiveNoFileComp
-			}
-			var ids []string
-			for i := range items {
-				ids = append(ids, items[i].ID+"\t"+items[i].Provider+": "+items[i].InstitutionID)
-			}
-			return ids, cobra.ShellCompDirectiveNoFileComp
-		},
+		Use:               "remove <id>",
+		Short:             "Remove a linked provider item",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: providerItemIDCompletion(ctx, state),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			activeStore, err := requireStore(state)
 			if err != nil {
