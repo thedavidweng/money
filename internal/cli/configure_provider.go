@@ -225,7 +225,7 @@ func newConfigureCommand(state *runtimeState, stdout io.Writer) *cobra.Command {
 		Example: "  money providers configure plaid\n  money providers configure bridge --force",
 		Args:    cobra.ExactArgs(1),
 		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-			return []string{"plaid", "bridge"}, cobra.ShellCompDirectiveNoFileComp
+			return []string{"plaid", "bridge", "snaptrade"}, cobra.ShellCompDirectiveNoFileComp
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var reader *bufio.Reader
@@ -239,6 +239,9 @@ func newConfigureCommand(state *runtimeState, stdout io.Writer) *cobra.Command {
 	cmd.Flags().String("client-id", "", "provider client ID")
 	cmd.Flags().String("secret", "", "provider secret")
 	cmd.Flags().String("client-secret", "", "provider client secret")
+	cmd.Flags().String("consumer-key", "", "snaptrade consumer key")
+	cmd.Flags().String("user-id", "", "snaptrade user ID (optional for personal keys)")
+	cmd.Flags().String("user-secret", "", "snaptrade user secret (optional for personal keys)")
 	cmd.Flags().String("environment", "", "provider environment (e.g. sandbox)")
 	_ = cmd.RegisterFlagCompletionFunc("environment", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		return []string{"sandbox", "production"}, cobra.ShellCompDirectiveNoFileComp

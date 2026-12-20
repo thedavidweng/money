@@ -111,12 +111,24 @@ var BridgeSpec = ProviderSpec{
 	HelpURL: "https://dashboard.bridgeapi.io/dashboard/secret-management",
 }
 
+var SnapTradeSpec = ProviderSpec{
+	Name:         "snaptrade",
+	SecretFields: []string{"client_id", "consumer_key"},
+	OptionalFields: map[string]string{
+		"user_id":     "",
+		"user_secret": "",
+	},
+	HelpURL: "https://dashboard.snaptrade.com/",
+}
+
 func ProviderSpecByName(name string) (ProviderSpec, bool) {
 	switch name {
 	case "plaid":
 		return PlaidSpec, true
 	case "bridge":
 		return BridgeSpec, true
+	case "snaptrade":
+		return SnapTradeSpec, true
 	}
 	return ProviderSpec{}, false
 }

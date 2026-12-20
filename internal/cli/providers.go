@@ -35,10 +35,11 @@ func newProvidersCommand(ctx context.Context, state *runtimeState, stdout, stder
 	cmd := &cobra.Command{
 		Use:     "providers",
 		Short:   "Manage financial data providers",
-		Example: "  money providers plaid link\n  money providers bridge link\n  money providers configure plaid",
+		Example: "  money providers plaid link\n  money providers bridge link\n  money providers snaptrade link\n  money providers configure plaid",
 	}
 	cmd.AddCommand(newPlaidProviderCommand(ctx, state, stdout, stderr))
 	cmd.AddCommand(newProviderLinkCommand(ctx, state, "bridge", stdout))
+	cmd.AddCommand(newProviderLinkCommand(ctx, state, "snaptrade", stdout))
 	cmd.AddCommand(newConfigureCommand(state, stdout))
 	return cmd
 }

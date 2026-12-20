@@ -53,6 +53,12 @@ type LiabilityQuerier interface {
 	QueryLiabilities(ctx context.Context, item ProviderItem) (Liabilities, error)
 }
 
+// ExistingItemLister is an optional interface for providers that can import
+// already-authorized connections directly without starting a new link session.
+type ExistingItemLister interface {
+	ListExistingItems(ctx context.Context) ([]LinkedItem, error)
+}
+
 type InvestmentHoldings struct {
 	Accounts   []FinancialAccount   `json:"accounts"`
 	Holdings   []InvestmentHolding  `json:"holdings"`

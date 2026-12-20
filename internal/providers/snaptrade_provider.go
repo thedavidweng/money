@@ -1,0 +1,391 @@
+package providers
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/thedavidweng/money/internal/config"
+)
+
+type snapTradeAPI interface {
+	ListAuthorizations(ctx context.Context) ([]SnapTradeAuthorization, error)
+	CreateLoginURL(ctx context.Context, req SnapTradeLoginRequest) (string, error)
+	ListAccounts(ctx context.Context) ([]SnapTradeAccount, error)
+	ListTransactions(ctx context.Context, accountID, startDate string) ([]SnapTradeTransaction, error)
+	ListPositions(ctx context.Context, accountID string) ([]SnapTradePosition, error)
+}
+
+type snapTradeProvider struct {
+	cfg          config.ProviderConfig
+	client       snapTradeAPI
+	pollInterval time.Duration
+	now          func() time.Time
+}
+
+var (
+	_ Provider       = snapTradeProvider{}
+	_ HoldingQuerier = snapTradeProvider{}
+)
+
+func newSnapTradeProvider(cfg config.ProviderConfig) snapTradeProvider {
+	return snapTradeProvider{
+		cfg:          cfg,
+		pollInterval: 2 * time.Second,
+		now:          time.Now,
+	}
+}
+
+func (p snapTradeProvider) Name() string {
+	return "snaptrade"
+}
+
+func (p snapTradeProvider) ValidateConfig(ctx context.Context) []ConfigDiagnostic {
+	for _, field := range []string{"client_id", "consumer_key"} {
+		if p.cfg.Fields == nil || p.cfg.Fields[field] == "" {
+			return []ConfigDiagnostic{{
+				Code:     "PROVIDER_CREDENTIALS_MISSING",
+				Message:  "snaptrade credentials are missing.",
+				Severity: "warn",
+			}}
+		}
+	}
+	return nil
+}
+
+func (p snapTradeProvider) SearchInstitutions(ctx context.Context, query string) ([]Institution, error) {
+	return nil, ErrProviderNotImplemented
+}
+
+func (p snapTradeProvider) CreateLinkSession(ctx context.Context, request *LinkRequest) (LinkSession, error) {
+	client, err := p.snapTradeClient()
+	if err != nil {
+		return LinkSession{}, err
+	}
+	existing, err := client.ListAuthorizations(ctx)
+	if err != nil {
+		return LinkSession{}, err
+	}
+	loginURL, err := client.CreateLoginURL(ctx, SnapTradeLoginRequest{
+		ConnectionType: "read",
+		CustomRedirect: request.RedirectURI,
+	})
+	if err != nil {
+		return LinkSession{}, err
+	}
+	return LinkSession{
+		Provider:                "snaptrade",
+		URL:                     loginURL,
+		State:                   request.State,
+		Products:                []string{"transactions", "investments"},
+		ExistingProviderItemIDs: snapTradeAuthIDs(existing),
+	}, nil
+}
+
+func (p snapTradeProvider) ExchangeLinkToken(ctx context.Context, session *LinkSession, callback *LinkCallback) (LinkedItem, error) {
+	client, err := p.snapTradeClient()
+	if err != nil {
+		return LinkedItem{}, err
+	}
+	seen := map[string]bool{}
+	for _, id := range session.ExistingProviderItemIDs {
+		seen[id] = true
+	}
+	ticker := time.NewTicker(p.pollInterval)
+	defer ticker.Stop()
+	for {
+		auths, err := client.ListAuthorizations(ctx)
+		if err != nil {
+			return LinkedItem{}, err
+		}
+		for _, auth := range auths {
+			if !auth.Disabled && !seen[auth.ID] {
+				return p.linkedItem(auth), nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return LinkedItem{}, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+// ListExistingItems returns all active brokerage authorizations currently connected
+// to this SnapTrade account, mapped into money LinkedItems for direct import.
+func (p snapTradeProvider) ListExistingItems(ctx context.Context) ([]LinkedItem, error) {
+	client, err := p.snapTradeClient()
+	if err != nil {
+		return nil, err
+	}
+	auths, err := client.ListAuthorizations(ctx)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]LinkedItem, 0, len(auths))
+	for _, auth := range auths {
+		if auth.Disabled {
+			continue
+		}
+		items = append(items, p.linkedItem(auth))
+	}
+	return items, nil
+}
+
+func (p snapTradeProvider) Sync(ctx context.Context, item *ProviderItem, sink SyncSink) (SyncResult, error) {
+	client, err := p.snapTradeClient()
+	if err != nil {
+		return SyncResult{}, err
+	}
+	result := SyncResult{Provider: "snaptrade", ProviderItemID: item.ID}
+
+	allAccounts, err := client.ListAccounts(ctx)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	accounts := filterSnapTradeAccounts(allAccounts, item.ProviderExternalItemID)
+	for i := range accounts {
+		mapped := mapSnapTradeAccount(item.ID, &accounts[i])
+		if err := sink.UpsertAccount(ctx, &mapped); err != nil {
+			return SyncResult{}, err
+		}
+		result.AccountsSeen++
+	}
+
+	startDate := snapTradeStartDate(item.TransactionCursor)
+	for i := range accounts {
+		txs, err := client.ListTransactions(ctx, accounts[i].ID, startDate)
+		if err != nil {
+			return SyncResult{}, err
+		}
+		mapped := make([]Transaction, 0, len(txs))
+		for j := range txs {
+			mapped = append(mapped, mapSnapTradeTransaction(item.ID, accounts[i].ID, accounts[i].Currency, &txs[j]))
+		}
+		if err := upsertTransactions(ctx, sink, mapped); err != nil {
+			return SyncResult{}, err
+		}
+		result.TransactionsAdded += len(mapped)
+	}
+
+	nowFn := p.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	result.NextTransactionCursor = nowFn().UTC().Format("2006-01-02")
+	return result, nil
+}
+
+func (p snapTradeProvider) QueryHoldings(ctx context.Context, item ProviderItem) (InvestmentHoldings, error) {
+	client, err := p.snapTradeClient()
+	if err != nil {
+		return InvestmentHoldings{}, err
+	}
+	allAccounts, err := client.ListAccounts(ctx)
+	if err != nil {
+		return InvestmentHoldings{}, err
+	}
+	accounts := filterSnapTradeAccounts(allAccounts, item.ProviderExternalItemID)
+
+	out := InvestmentHoldings{
+		Accounts: make([]FinancialAccount, 0, len(accounts)),
+	}
+	seenSecurities := map[string]bool{}
+	for i := range accounts {
+		acct := &accounts[i]
+		out.Accounts = append(out.Accounts, mapSnapTradeAccount(item.ID, acct))
+		if strings.EqualFold(acct.Kind, "line_of_credit") {
+			continue
+		}
+		positions, err := client.ListPositions(ctx, acct.ID)
+		if err != nil {
+			return InvestmentHoldings{}, err
+		}
+		for j := range positions {
+			pos := &positions[j]
+			secID := pos.SecurityID
+			if secID == "" {
+				secID = pos.Symbol
+			}
+			if secID != "" && !seenSecurities[secID] {
+				seenSecurities[secID] = true
+				var ticker *string
+				if pos.Symbol != "" {
+					s := pos.Symbol
+					ticker = &s
+				}
+				out.Securities = append(out.Securities, InvestmentSecurity{
+					SecurityID:   secID,
+					Name:         pos.Name,
+					TickerSymbol: ticker,
+					Type:         pos.Type,
+					ClosePrice:   pos.Price,
+					Currency:     pos.Currency,
+				})
+			}
+			var totalCostBasis *float64
+			if pos.CostBasis != nil {
+				cb := *pos.CostBasis * pos.Units
+				totalCostBasis = &cb
+			}
+			out.Holdings = append(out.Holdings, InvestmentHolding{
+				AccountID:        acct.ID,
+				SecurityID:       secID,
+				Quantity:         pos.Units,
+				InstitutionPrice: pos.Price,
+				InstitutionValue: pos.Units * pos.Price,
+				CostBasis:        totalCostBasis,
+				Currency:         pos.Currency,
+			})
+		}
+	}
+	return out, nil
+}
+
+func (p snapTradeProvider) snapTradeClient() (snapTradeAPI, error) {
+	if p.client != nil {
+		return p.client, nil
+	}
+	return NewSnapTradeClient(SnapTradeClientConfig{
+		ClientID:    p.cfg.Fields["client_id"],
+		ConsumerKey: p.cfg.Fields["consumer_key"],
+		UserID:      p.cfg.Fields["user_id"],
+		UserSecret:  p.cfg.Fields["user_secret"],
+		BaseURL:     p.cfg.Fields["base_url"],
+	})
+}
+
+func (p snapTradeProvider) linkedItem(auth SnapTradeAuthorization) LinkedItem {
+	instKey := auth.BrokerageSlug
+	if instKey == "" {
+		instKey = auth.BrokerageID
+	}
+	if instKey == "" {
+		instKey = auth.ID
+	}
+	institutionID := providerScopedID("snaptrade", instKey)
+	return LinkedItem{
+		Institution: Institution{
+			ID:                    institutionID,
+			Name:                  auth.BrokerageName,
+			Provider:              "snaptrade",
+			ProviderInstitutionID: instKey,
+		},
+		ProviderItem: ProviderItem{
+			ID:                     providerScopedID("snaptrade", auth.ID),
+			Provider:               "snaptrade",
+			InstitutionID:          institutionID,
+			ProviderExternalItemID: auth.ID,
+			EncryptedAccessToken:   []byte(auth.ID),
+			Status:                 "active",
+			Products:               []string{"transactions", "investments"},
+		},
+	}
+}
+
+func snapTradeAuthIDs(auths []SnapTradeAuthorization) []string {
+	ids := make([]string, 0, len(auths))
+	for _, a := range auths {
+		ids = append(ids, a.ID)
+	}
+	return ids
+}
+
+func filterSnapTradeAccounts(accounts []SnapTradeAccount, connectionID string) []SnapTradeAccount {
+	if connectionID == "" {
+		return accounts
+	}
+	filtered := make([]SnapTradeAccount, 0, len(accounts))
+	for _, acct := range accounts {
+		if acct.ConnectionID == connectionID {
+			filtered = append(filtered, acct)
+		}
+	}
+	return filtered
+}
+
+func mapSnapTradeAccount(providerItemID string, acct *SnapTradeAccount) FinancialAccount {
+	acctType := mapSnapTradeAccountType(acct.Kind)
+	mask := strings.TrimLeft(strings.TrimSpace(acct.MaskedAccountNumber), "*")
+	return FinancialAccount{
+		ProviderItemID:           providerItemID,
+		ProviderAccountID:        acct.ID,
+		Name:                     acct.DisplayName,
+		OfficialName:             acct.DisplayName,
+		Mask:                     mask,
+		Type:                     acctType,
+		Subtype:                  strings.ToLower(strings.TrimSpace(acct.RawType)),
+		CurrentBalanceMinorUnits: minorUnits(acct.NetValue),
+		Currency:                 acct.Currency,
+	}
+}
+
+func mapSnapTradeAccountType(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "line_of_credit", "credit":
+		return "credit"
+	case "depository", "bank", "checking", "savings":
+		return "depository"
+	case "loan":
+		return "loan"
+	default:
+		return "investment"
+	}
+}
+
+func mapSnapTradeTransaction(providerItemID, providerAccountID, defaultCurrency string, tx *SnapTradeTransaction) Transaction {
+	date := tx.Date
+	if len(date) >= 10 {
+		date = date[:10]
+	}
+	name := strings.TrimSpace(tx.Description)
+	if name == "" {
+		if tx.Symbol != "" {
+			name = strings.TrimSpace(tx.Type + " " + tx.Symbol)
+		} else {
+			name = tx.Type
+		}
+	}
+	currency := tx.Currency
+	if currency == "" {
+		currency = defaultCurrency
+	}
+	if currency == "" {
+		currency = "USD"
+	}
+	var category *string
+	if tx.Type != "" {
+		cat := tx.Type
+		category = &cat
+	}
+	txID := tx.ID
+	if txID == "" {
+		txID = fmt.Sprintf("%s:%s:%.2f:%s", providerAccountID, date, tx.Amount, name)
+	}
+	return Transaction{
+		ProviderItemID:        providerItemID,
+		ProviderTransactionID: txID,
+		ProviderAccountID:     providerAccountID,
+		Date:                  date,
+		AmountMinorUnits:      minorUnits(tx.Amount),
+		Name:                  name,
+		MerchantName:          name,
+		ProviderCategory:      category,
+		Currency:              currency,
+	}
+}
+
+// snapTradeStartDate subtracts a 7-day overlap window from the stored cursor date
+// so incremental syncs pick up late-settling or backdated transactions.
+func snapTradeStartDate(cursor string) string {
+	trimmed := strings.TrimSpace(cursor)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := time.Parse("2006-01-02", trimmed)
+	if err != nil {
+		return ""
+	}
+	return parsed.AddDate(0, 0, -7).Format("2006-01-02")
+}
