@@ -7,8 +7,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -84,15 +86,17 @@ type SnapTradeAuthorization struct {
 }
 
 type SnapTradeAccount struct {
-	ID                  string
-	ConnectionID        string
-	Kind                string
-	DisplayName         string
-	Status              string
-	MaskedAccountNumber string
-	RawType             string
-	NetValue            float64
-	Currency            string
+	ID                               string
+	ConnectionID                     string
+	Kind                             string
+	DisplayName                      string
+	Status                           string
+	MaskedAccountNumber              string
+	RawType                          string
+	NetValue                         float64
+	Currency                         string
+	TransactionsInitialSyncCompleted *bool
+	TransactionsLastSuccessfulSync   string
 }
 
 type SnapTradeTransaction struct {
@@ -101,6 +105,10 @@ type SnapTradeTransaction struct {
 	Date        string
 	Description string
 	Amount      float64
+	Price       float64
+	Units       float64
+	Fee         float64
+	FXRate      float64
 	Currency    string
 	Symbol      string
 }
@@ -114,6 +122,7 @@ type SnapTradePosition struct {
 	Price          float64
 	CostBasis      *float64
 	Currency       string
+	Multiplier     float64
 	CashEquivalent bool
 }
 
@@ -192,6 +201,12 @@ func (c *SnapTradeClient) ListAccounts(ctx context.Context) ([]SnapTradeAccount,
 				Amount   float64 `json:"amount"`
 				Currency string  `json:"currency"`
 			} `json:"net_value"`
+			SyncStatus *struct {
+				Transactions *struct {
+					InitialSyncCompleted *bool   `json:"initial_sync_completed"`
+					LastSuccessfulSync   *string `json:"last_successful_sync"`
+				} `json:"transactions"`
+			} `json:"sync_status"`
 		} `json:"results"`
 	}
 	if err := c.doJSON(ctx, http.MethodGet, "/accounts/all", nil, nil, &resp); err != nil {
@@ -208,7 +223,7 @@ func (c *SnapTradeClient) ListAccounts(ctx context.Context) ([]SnapTradeAccount,
 				currency = item.NetValue.Currency
 			}
 		}
-		accounts = append(accounts, SnapTradeAccount{
+		account := SnapTradeAccount{
 			ID:                  item.ID,
 			ConnectionID:        item.ConnectionID,
 			Kind:                item.Kind,
@@ -218,12 +233,19 @@ func (c *SnapTradeClient) ListAccounts(ctx context.Context) ([]SnapTradeAccount,
 			RawType:             item.RawType,
 			NetValue:            netVal,
 			Currency:            currency,
-		})
+		}
+		if item.SyncStatus != nil && item.SyncStatus.Transactions != nil {
+			account.TransactionsInitialSyncCompleted = item.SyncStatus.Transactions.InitialSyncCompleted
+			if item.SyncStatus.Transactions.LastSuccessfulSync != nil {
+				account.TransactionsLastSuccessfulSync = *item.SyncStatus.Transactions.LastSuccessfulSync
+			}
+		}
+		accounts = append(accounts, account)
 	}
 	return accounts, nil
 }
 
-func (c *SnapTradeClient) ListTransactions(ctx context.Context, accountID, startDate string) ([]SnapTradeTransaction, error) {
+func (c *SnapTradeClient) ListTransactions(ctx context.Context, accountID, startDate, endDate string) ([]SnapTradeTransaction, error) {
 	const pageSize = 1000
 	var all []SnapTradeTransaction
 	for offset := 0; ; {
@@ -234,13 +256,20 @@ func (c *SnapTradeClient) ListTransactions(ctx context.Context, accountID, start
 		if startDate != "" {
 			params = append(params, [2]string{"startDate", startDate})
 		}
+		if endDate != "" {
+			params = append(params, [2]string{"endDate", endDate})
+		}
 		var resp struct {
 			Data []struct {
-				TransactionID string `json:"transaction_id"`
-				Type          string `json:"type"`
-				Date          string `json:"date"`
-				Description   string `json:"description"`
-				Amount        string `json:"amount"`
+				TransactionID string  `json:"transaction_id"`
+				Type          string  `json:"type"`
+				Date          string  `json:"date"`
+				Description   string  `json:"description"`
+				Amount        string  `json:"amount"`
+				Price         *string `json:"price"`
+				Units         string  `json:"units"`
+				Fee           string  `json:"fee"`
+				FXRate        *string `json:"fx_rate"`
 				PricedIn      *struct {
 					Code string `json:"code"`
 				} `json:"priced_in"`
@@ -258,10 +287,27 @@ func (c *SnapTradeClient) ListTransactions(ctx context.Context, accountID, start
 		if err := c.doJSON(ctx, http.MethodGet, path, params, nil, &resp); err != nil {
 			return nil, err
 		}
-		for _, item := range resp.Data {
+		for i := range resp.Data {
+			item := &resp.Data[i]
 			amount, err := parseSnapTradeDecimal(item.Amount)
 			if err != nil {
 				return nil, fmt.Errorf("parse snaptrade transaction amount %q: %w", item.Amount, err)
+			}
+			price, err := parseOptionalSnapTradeDecimal(item.Price)
+			if err != nil {
+				return nil, fmt.Errorf("parse snaptrade transaction price %q: %w", valueOrEmpty(item.Price), err)
+			}
+			units, err := parseSnapTradeDecimal(item.Units)
+			if err != nil {
+				return nil, fmt.Errorf("parse snaptrade transaction units %q: %w", item.Units, err)
+			}
+			fee, err := parseSnapTradeDecimal(item.Fee)
+			if err != nil {
+				return nil, fmt.Errorf("parse snaptrade transaction fee %q: %w", item.Fee, err)
+			}
+			fxRate, err := parseOptionalSnapTradeDecimal(item.FXRate)
+			if err != nil {
+				return nil, fmt.Errorf("parse snaptrade transaction fx_rate %q: %w", valueOrEmpty(item.FXRate), err)
 			}
 			currency := ""
 			if item.PricedIn != nil {
@@ -277,6 +323,10 @@ func (c *SnapTradeClient) ListTransactions(ctx context.Context, accountID, start
 				Date:        item.Date,
 				Description: item.Description,
 				Amount:      amount,
+				Price:       price,
+				Units:       units,
+				Fee:         fee,
+				FXRate:      fxRate,
 				Currency:    currency,
 				Symbol:      symbol,
 			})
@@ -292,12 +342,14 @@ func (c *SnapTradeClient) ListPositions(ctx context.Context, accountID string) (
 	var resp struct {
 		Results []struct {
 			Instrument struct {
-				ID          string `json:"id"`
-				Kind        string `json:"kind"`
-				Symbol      string `json:"symbol"`
-				RawSymbol   string `json:"raw_symbol"`
-				Description string `json:"description"`
-				Currency    string `json:"currency"`
+				ID          string  `json:"id"`
+				Kind        string  `json:"kind"`
+				Code        string  `json:"code"`
+				Symbol      string  `json:"symbol"`
+				RawSymbol   string  `json:"raw_symbol"`
+				Description string  `json:"description"`
+				Currency    string  `json:"currency"`
+				Multiplier  *string `json:"multiplier"`
 			} `json:"instrument"`
 			Units          string  `json:"units"`
 			Price          string  `json:"price"`
@@ -329,9 +381,19 @@ func (c *SnapTradeClient) ListPositions(ctx context.Context, accountID string) (
 			}
 			costBasis = &val
 		}
+		multiplier := 1.0
+		if item.Instrument.Multiplier != nil && strings.TrimSpace(*item.Instrument.Multiplier) != "" {
+			multiplier, err = parseSnapTradeDecimal(*item.Instrument.Multiplier)
+			if err != nil {
+				return nil, fmt.Errorf("parse snaptrade instrument multiplier %q: %w", *item.Instrument.Multiplier, err)
+			}
+		}
 		symbol := item.Instrument.Symbol
 		if symbol == "" {
 			symbol = item.Instrument.RawSymbol
+		}
+		if symbol == "" {
+			symbol = item.Instrument.Code
 		}
 		name := item.Instrument.Description
 		if name == "" {
@@ -342,10 +404,14 @@ func (c *SnapTradeClient) ListPositions(ctx context.Context, accountID string) (
 			currency = item.Instrument.Currency
 		}
 		if currency == "" {
-			currency = "USD"
+			currency = item.Instrument.Code
+		}
+		securityID := item.Instrument.ID
+		if securityID == "" && item.Instrument.Kind == "cash" && item.Instrument.Code != "" {
+			securityID = "snaptrade:cash:" + item.Instrument.Code
 		}
 		positions = append(positions, SnapTradePosition{
-			SecurityID:     item.Instrument.ID,
+			SecurityID:     securityID,
 			Symbol:         symbol,
 			Name:           name,
 			Type:           item.Instrument.Kind,
@@ -353,6 +419,7 @@ func (c *SnapTradeClient) ListPositions(ctx context.Context, accountID string) (
 			Price:          price,
 			CostBasis:      costBasis,
 			Currency:       currency,
+			Multiplier:     multiplier,
 			CashEquivalent: item.CashEquivalent,
 		})
 	}
@@ -415,7 +482,7 @@ func (c *SnapTradeClient) doJSON(ctx context.Context, method, path string, extra
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			return err
+			return redactedSnapTradeNetworkError{message: redactSnapTradeSecrets(err.Error(), c.userSecret, c.consumerKey), err: err}
 		}
 		payload, readErr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
@@ -434,7 +501,7 @@ func (c *SnapTradeClient) doJSON(ctx context.Context, method, path string, extra
 				Provider:   "snaptrade",
 				StatusCode: resp.StatusCode,
 				Code:       resp.Status,
-				Message:    strings.TrimSpace(string(payload)),
+				Message:    redactSnapTradeSecrets(strings.TrimSpace(string(payload)), c.userSecret, c.consumerKey, req.Header.Get("Signature")),
 			}
 		}
 		if out != nil && len(payload) > 0 {
@@ -445,6 +512,34 @@ func (c *SnapTradeClient) doJSON(ctx context.Context, method, path string, extra
 		return nil
 	}
 	return fmt.Errorf("snaptrade request to %s exceeded retry attempts", path)
+}
+
+type redactedSnapTradeNetworkError struct {
+	message string
+	err     error
+}
+
+func (e redactedSnapTradeNetworkError) Error() string { return e.message }
+func (e redactedSnapTradeNetworkError) Unwrap() error { return e.err }
+
+func (e redactedSnapTradeNetworkError) Timeout() bool {
+	var netErr net.Error
+	return errors.As(e.err, &netErr) && netErr.Timeout()
+}
+
+func redactSnapTradeSecrets(text string, secrets ...string) string {
+	redacted := text
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		for _, form := range []string{secret, url.QueryEscape(secret), url.PathEscape(secret)} {
+			if form != "" {
+				redacted = strings.ReplaceAll(redacted, form, "[redacted]")
+			}
+		}
+	}
+	return redacted
 }
 
 var snapTradeRetrySecondsPattern = regexp.MustCompile(`(?i)available in (\d+) seconds?`)
@@ -505,4 +600,18 @@ func parseSnapTradeDecimal(value string) (float64, error) {
 		return 0, nil
 	}
 	return strconv.ParseFloat(trimmed, 64)
+}
+
+func parseOptionalSnapTradeDecimal(value *string) (float64, error) {
+	if value == nil {
+		return 0, nil
+	}
+	return parseSnapTradeDecimal(*value)
+}
+
+func valueOrEmpty(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
 }

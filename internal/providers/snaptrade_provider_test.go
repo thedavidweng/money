@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -102,7 +104,7 @@ func TestSnapTradeClientPaginatesTransactionsAndVerifiesSignature(t *testing.T) 
 		t.Fatalf("new client: %v", err)
 	}
 
-	txs, err := client.ListTransactions(context.Background(), "acc_1", "2026-12-01")
+	txs, err := client.ListTransactions(context.Background(), "acc_1", "2026-12-01", "2026-12-19")
 	if err != nil {
 		t.Fatalf("list transactions: %v", err)
 	}
@@ -112,31 +114,39 @@ func TestSnapTradeClientPaginatesTransactionsAndVerifiesSignature(t *testing.T) 
 	if len(seenPaths) != 2 {
 		t.Fatalf("expected 2 paginated requests, got %d", len(seenPaths))
 	}
+	if !strings.Contains(seenPaths[0], "startDate=2026-12-01") || !strings.Contains(seenPaths[0], "endDate=2026-12-19") {
+		t.Fatalf("transaction date filters missing from %q", seenPaths[0])
+	}
 }
 
 func TestSnapTradeProviderSyncAndQueryHoldings(t *testing.T) {
 	costBasis := 10.50
+	syncCompleted := true
 	client := &fakeSnapTradeClient{
 		accounts: []SnapTradeAccount{
 			{
-				ID:                  "acc_visa",
-				ConnectionID:        "auth_1",
-				Kind:                "line_of_credit",
-				DisplayName:         "Fidelity Rewards Visa",
-				MaskedAccountNumber: "****6624",
-				RawType:             "Fidelity Credit Card",
-				NetValue:            -125.40,
-				Currency:            "USD",
+				ID:                               "acc_visa",
+				ConnectionID:                     "auth_1",
+				Kind:                             "line_of_credit",
+				DisplayName:                      "Fidelity Rewards Visa",
+				MaskedAccountNumber:              "****6624",
+				RawType:                          "Fidelity Credit Card",
+				NetValue:                         -125.40,
+				Currency:                         "USD",
+				TransactionsInitialSyncCompleted: &syncCompleted,
+				TransactionsLastSuccessfulSync:   "2026-12-18",
 			},
 			{
-				ID:                  "acc_hsa",
-				ConnectionID:        "auth_1",
-				Kind:                "investment",
-				DisplayName:         "Health Savings Account",
-				MaskedAccountNumber: "****5005",
-				RawType:             "HSA",
-				NetValue:            1000.00,
-				Currency:            "USD",
+				ID:                               "acc_hsa",
+				ConnectionID:                     "auth_1",
+				Kind:                             "investment",
+				DisplayName:                      "Health Savings Account",
+				MaskedAccountNumber:              "****5005",
+				RawType:                          "HSA",
+				NetValue:                         1000.00,
+				Currency:                         "USD",
+				TransactionsInitialSyncCompleted: &syncCompleted,
+				TransactionsLastSuccessfulSync:   "2026-12-19",
 			},
 			{
 				ID:           "acc_other_conn",
@@ -192,7 +202,6 @@ func TestSnapTradeProviderSyncAndQueryHoldings(t *testing.T) {
 			"consumer_key": "secret",
 		}},
 		client: client,
-		now:    func() time.Time { return time.Date(2026, 12, 20, 6, 0, 0, 0, time.UTC) },
 	}
 
 	sink := &recordingSyncSink{}
@@ -205,7 +214,7 @@ func TestSnapTradeProviderSyncAndQueryHoldings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sync: %v", err)
 	}
-	if result.AccountsSeen != 2 || result.TransactionsAdded != 2 || result.NextTransactionCursor != "2026-12-20" {
+	if result.AccountsSeen != 2 || result.TransactionsAdded != 2 || result.NextTransactionCursor != "2026-12-18" {
 		t.Fatalf("result = %#v", result)
 	}
 	if client.lastStartDate != "2026-12-03" {
@@ -234,6 +243,125 @@ func TestSnapTradeProviderSyncAndQueryHoldings(t *testing.T) {
 	}
 }
 
+func TestSnapTradeProviderQueryTransactionsUsesDateRange(t *testing.T) {
+	client := &fakeSnapTradeClient{
+		accounts: []SnapTradeAccount{{ID: "acc_1", ConnectionID: "auth_1", Currency: "USD"}},
+		txByAccount: map[string][]SnapTradeTransaction{
+			"acc_1": {{ID: "tx_1", Date: "2026-12-10T00:00:00Z", Amount: -12.34, Description: "SHOP"}},
+		},
+	}
+	provider := snapTradeProvider{client: client}
+	txs, err := provider.QueryTransactions(context.Background(), &ProviderItem{
+		ID:                     "snaptrade:auth_1",
+		ProviderExternalItemID: "auth_1",
+	}, "2026-12-01", "2026-12-19")
+	if err != nil {
+		t.Fatalf("query transactions: %v", err)
+	}
+	if len(txs) != 1 || txs[0].ProviderTransactionID != "tx_1" || client.lastStartDate != "2026-12-01" || client.lastEndDate != "2026-12-19" {
+		t.Fatalf("txs=%#v start=%q end=%q", txs, client.lastStartDate, client.lastEndDate)
+	}
+}
+
+func TestSnapTradeTransactionsWithoutIDsRemainDistinct(t *testing.T) {
+	txs := []SnapTradeTransaction{
+		{Date: "2026-12-10T00:00:00Z", Type: "FEE", Description: "FEE", Amount: -1.25, Currency: "USD"},
+		{Date: "2026-12-10T00:00:00Z", Type: "FEE", Description: "FEE", Amount: -1.25, Currency: "USD"},
+		{Date: "2026-12-10T00:00:00Z", Type: "FEE", Description: "FEE", Amount: -1.25, Units: 2, Currency: "USD"},
+	}
+	mapped := mapSnapTradeTransactions("snaptrade:auth", "acc", "USD", txs)
+	if len(mapped) != 3 {
+		t.Fatalf("mapped = %#v", mapped)
+	}
+	seen := map[string]bool{}
+	for i := range mapped {
+		if seen[mapped[i].ProviderTransactionID] {
+			t.Fatalf("duplicate fallback transaction ID %q in %#v", mapped[i].ProviderTransactionID, mapped)
+		}
+		seen[mapped[i].ProviderTransactionID] = true
+	}
+}
+
+func TestSnapTradeProviderAggregatesOptionHoldingsAndFallsBackCurrency(t *testing.T) {
+	costBasis := 5.0
+	client := &fakeSnapTradeClient{
+		accounts: []SnapTradeAccount{{ID: "acc_1", ConnectionID: "auth_1", Kind: "investment", Currency: "CAD"}},
+		posByAccount: map[string][]SnapTradePosition{
+			"acc_1": {
+				{SecurityID: "opt_1", Symbol: "AAPL  261218C00240000", Name: "AAPL call", Type: "option", Units: 1, Price: 10, CostBasis: &costBasis, Multiplier: 100},
+				{SecurityID: "opt_1", Symbol: "AAPL  261218C00240000", Name: "AAPL call", Type: "option", Units: 1, Price: 10, CostBasis: &costBasis, Multiplier: 100},
+			},
+		},
+	}
+	provider := snapTradeProvider{client: client}
+	holdings, err := provider.QueryHoldings(context.Background(), &ProviderItem{ID: "snaptrade:auth_1", ProviderExternalItemID: "auth_1"})
+	if err != nil {
+		t.Fatalf("query holdings: %v", err)
+	}
+	if len(holdings.Holdings) != 1 {
+		t.Fatalf("holdings = %#v", holdings.Holdings)
+	}
+	holding := holdings.Holdings[0]
+	if holding.Quantity != 2 || holding.InstitutionValue != 2000 || holding.InstitutionPrice != 10 || holding.Currency != "CAD" || holding.CostBasis == nil || *holding.CostBasis != 1000 {
+		t.Fatalf("holding = %#v", holding)
+	}
+	if len(holdings.Securities) != 1 || holdings.Securities[0].Currency != "CAD" {
+		t.Fatalf("securities = %#v", holdings.Securities)
+	}
+}
+
+func TestSnapTradeClientParsesCashAndOptionPositions(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"results": [
+				{"instrument":{"kind":"cash","code":"EUR"},"units":"100.25","price":"1","cost_basis":null,"currency":null,"cash_equivalent":true},
+				{"instrument":{"kind":"option","id":"opt-1","symbol":"AAPL  261218C00240000","multiplier":"100","description":"AAPL call"},"units":"2","price":"3.5","cost_basis":"2","currency":null,"cash_equivalent":false}
+			],
+			"data_freshness":{"as_of":"2026-12-19 00:00:00+00:00"}
+		}`))
+	}))
+	defer server.Close()
+	client, err := NewSnapTradeClient(&SnapTradeClientConfig{ClientID: "cid", ConsumerKey: "key", BaseURL: server.URL, HTTPClient: server.Client()})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	positions, err := client.ListPositions(context.Background(), "acc_1")
+	if err != nil {
+		t.Fatalf("list positions: %v", err)
+	}
+	if len(positions) != 2 || positions[0].SecurityID != "snaptrade:cash:EUR" || positions[0].Currency != "EUR" || positions[1].Multiplier != 100 || positions[1].CostBasis == nil || *positions[1].CostBasis != 2 {
+		t.Fatalf("positions = %#v", positions)
+	}
+}
+
+func TestSnapTradeErrorsRedactUserSecret(t *testing.T) {
+	secret := "secret/with+space"
+	var requestSignature string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestSignature = r.Header.Get("Signature")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"detail":"bad userSecret=` + url.QueryEscape(secret) + ` signature=` + requestSignature + `"}`))
+	}))
+	client, err := NewSnapTradeClient(&SnapTradeClientConfig{
+		ClientID: "cid", ConsumerKey: "consumer-secret", UserID: "user", UserSecret: secret,
+		BaseURL: server.URL, HTTPClient: server.Client(),
+	})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	_, err = client.ListAccounts(context.Background())
+	if err == nil || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), url.QueryEscape(secret)) || strings.Contains(err.Error(), "consumer-secret") || strings.Contains(err.Error(), requestSignature) {
+		t.Fatalf("API error was not redacted: %v", err)
+	}
+	server.Close()
+
+	_, err = client.ListAccounts(context.Background())
+	if err == nil || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), url.QueryEscape(secret)) || strings.Contains(err.Error(), "consumer-secret") {
+		t.Fatalf("network error was not redacted: %v", err)
+	}
+}
+
 func TestSnapTradeProviderValidateConfig(t *testing.T) {
 	missing := snapTradeProvider{}.ValidateConfig(context.Background())
 	if len(missing) != 1 || missing[0].Code != "PROVIDER_CREDENTIALS_MISSING" {
@@ -245,6 +373,25 @@ func TestSnapTradeProviderValidateConfig(t *testing.T) {
 	}}}.ValidateConfig(context.Background())
 	if len(valid) != 0 {
 		t.Fatalf("valid diagnostics = %#v", valid)
+	}
+}
+
+func TestSnapTradeClientParsesTransactionSyncStatus(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"kind":"investment","id":"acc_1","connection_id":"auth_1","masked_account_number":"****1","sync_status":{"transactions":{"initial_sync_completed":true,"last_successful_sync":"2026-12-18"}},"net_value":{"amount":1,"currency":"USD"}}]}`))
+	}))
+	defer server.Close()
+	client, err := NewSnapTradeClient(&SnapTradeClientConfig{ClientID: "cid", ConsumerKey: "key", BaseURL: server.URL, HTTPClient: server.Client()})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	accounts, err := client.ListAccounts(context.Background())
+	if err != nil {
+		t.Fatalf("list accounts: %v", err)
+	}
+	if len(accounts) != 1 || accounts[0].TransactionsInitialSyncCompleted == nil || !*accounts[0].TransactionsInitialSyncCompleted || accounts[0].TransactionsLastSuccessfulSync != "2026-12-18" {
+		t.Fatalf("accounts = %#v", accounts)
 	}
 }
 
@@ -292,6 +439,7 @@ type fakeSnapTradeClient struct {
 	txByAccount   map[string][]SnapTradeTransaction
 	posByAccount  map[string][]SnapTradePosition
 	lastStartDate string
+	lastEndDate   string
 }
 
 func (f *fakeSnapTradeClient) ListAuthorizations(ctx context.Context) ([]SnapTradeAuthorization, error) {
@@ -306,8 +454,9 @@ func (f *fakeSnapTradeClient) ListAccounts(ctx context.Context) ([]SnapTradeAcco
 	return f.accounts, nil
 }
 
-func (f *fakeSnapTradeClient) ListTransactions(ctx context.Context, accountID, startDate string) ([]SnapTradeTransaction, error) {
+func (f *fakeSnapTradeClient) ListTransactions(ctx context.Context, accountID, startDate, endDate string) ([]SnapTradeTransaction, error) {
 	f.lastStartDate = startDate
+	f.lastEndDate = endDate
 	return f.txByAccount[accountID], nil
 }
 

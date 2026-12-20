@@ -13,7 +13,7 @@ type snapTradeAPI interface {
 	ListAuthorizations(ctx context.Context) ([]SnapTradeAuthorization, error)
 	CreateLoginURL(ctx context.Context, req SnapTradeLoginRequest) (string, error)
 	ListAccounts(ctx context.Context) ([]SnapTradeAccount, error)
-	ListTransactions(ctx context.Context, accountID, startDate string) ([]SnapTradeTransaction, error)
+	ListTransactions(ctx context.Context, accountID, startDate, endDate string) ([]SnapTradeTransaction, error)
 	ListPositions(ctx context.Context, accountID string) ([]SnapTradePosition, error)
 }
 
@@ -21,19 +21,18 @@ type snapTradeProvider struct {
 	cfg          config.ProviderConfig
 	client       snapTradeAPI
 	pollInterval time.Duration
-	now          func() time.Time
 }
 
 var (
-	_ Provider       = snapTradeProvider{}
-	_ HoldingQuerier = snapTradeProvider{}
+	_ Provider           = snapTradeProvider{}
+	_ TransactionQuerier = snapTradeProvider{}
+	_ HoldingQuerier     = snapTradeProvider{}
 )
 
 func newSnapTradeProvider(cfg config.ProviderConfig) snapTradeProvider {
 	return snapTradeProvider{
 		cfg:          cfg,
 		pollInterval: 2 * time.Second,
-		now:          time.Now,
 	}
 }
 
@@ -156,26 +155,44 @@ func (p snapTradeProvider) Sync(ctx context.Context, item *ProviderItem, sink Sy
 
 	startDate := snapTradeStartDate(item.TransactionCursor)
 	for i := range accounts {
-		txs, err := client.ListTransactions(ctx, accounts[i].ID, startDate)
+		txs, err := client.ListTransactions(ctx, accounts[i].ID, startDate, "")
 		if err != nil {
 			return SyncResult{}, err
 		}
-		mapped := make([]Transaction, 0, len(txs))
-		for j := range txs {
-			mapped = append(mapped, mapSnapTradeTransaction(item.ID, accounts[i].ID, accounts[i].Currency, &txs[j]))
-		}
+		mapped := mapSnapTradeTransactions(item.ID, accounts[i].ID, accounts[i].Currency, txs)
 		if err := upsertTransactions(ctx, sink, mapped); err != nil {
 			return SyncResult{}, err
 		}
 		result.TransactionsAdded += len(mapped)
 	}
 
-	nowFn := p.now
-	if nowFn == nil {
-		nowFn = time.Now
+	if watermark := snapTradeTransactionWatermark(accounts); watermark != "" {
+		result.NextTransactionCursor = watermark
+	} else {
+		result.NextTransactionCursor = item.TransactionCursor
 	}
-	result.NextTransactionCursor = nowFn().UTC().Format("2006-01-02")
 	return result, nil
+}
+
+func (p snapTradeProvider) QueryTransactions(ctx context.Context, item *ProviderItem, startDate, endDate string) ([]Transaction, error) {
+	client, err := p.snapTradeClient()
+	if err != nil {
+		return nil, err
+	}
+	allAccounts, err := client.ListAccounts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	accounts := filterSnapTradeAccounts(allAccounts, item.ProviderExternalItemID)
+	out := []Transaction{}
+	for i := range accounts {
+		txs, err := client.ListTransactions(ctx, accounts[i].ID, startDate, endDate)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, mapSnapTradeTransactions(item.ID, accounts[i].ID, accounts[i].Currency, txs)...)
+	}
+	return out, nil
 }
 
 func (p snapTradeProvider) QueryHoldings(ctx context.Context, item *ProviderItem) (InvestmentHoldings, error) {
@@ -193,6 +210,12 @@ func (p snapTradeProvider) QueryHoldings(ctx context.Context, item *ProviderItem
 		Accounts: make([]FinancialAccount, 0, len(accounts)),
 	}
 	seenSecurities := map[string]bool{}
+	type aggregateHolding struct {
+		holding    InvestmentHolding
+		multiplier float64
+	}
+	aggregated := map[string]*aggregateHolding{}
+	holdingOrder := []string{}
 	for i := range accounts {
 		acct := &accounts[i]
 		out.Accounts = append(out.Accounts, mapSnapTradeAccount(item.ID, acct))
@@ -206,10 +229,20 @@ func (p snapTradeProvider) QueryHoldings(ctx context.Context, item *ProviderItem
 		for j := range positions {
 			pos := &positions[j]
 			secID := pos.SecurityID
-			if secID == "" {
-				secID = pos.Symbol
+			if secID == "" && pos.Symbol != "" {
+				secID = "snaptrade:symbol:" + pos.Symbol
 			}
-			if secID != "" && !seenSecurities[secID] {
+			if secID == "" {
+				return InvestmentHoldings{}, fmt.Errorf("snaptrade position in account %q has neither an instrument ID nor a symbol", acct.ID)
+			}
+			currency := pos.Currency
+			if currency == "" {
+				currency = acct.Currency
+			}
+			if currency == "" {
+				return InvestmentHoldings{}, fmt.Errorf("snaptrade position %q in account %q is missing a currency", secID, acct.ID)
+			}
+			if !seenSecurities[secID] {
 				seenSecurities[secID] = true
 				var ticker *string
 				if pos.Symbol != "" {
@@ -222,24 +255,46 @@ func (p snapTradeProvider) QueryHoldings(ctx context.Context, item *ProviderItem
 					TickerSymbol: ticker,
 					Type:         pos.Type,
 					ClosePrice:   pos.Price,
-					Currency:     pos.Currency,
+					Currency:     currency,
 				})
 			}
-			var totalCostBasis *float64
-			if pos.CostBasis != nil {
-				cb := *pos.CostBasis * pos.Units
-				totalCostBasis = &cb
+			multiplier := pos.Multiplier
+			if multiplier == 0 {
+				multiplier = 1
 			}
-			out.Holdings = append(out.Holdings, InvestmentHolding{
-				AccountID:        acct.ID,
-				SecurityID:       secID,
-				Quantity:         pos.Units,
-				InstitutionPrice: pos.Price,
-				InstitutionValue: pos.Units * pos.Price,
-				CostBasis:        totalCostBasis,
-				Currency:         pos.Currency,
-			})
+			value := pos.Units * pos.Price * multiplier
+			key := acct.ID + "\x00" + secID
+			aggregate, ok := aggregated[key]
+			if !ok {
+				aggregate = &aggregateHolding{
+					holding: InvestmentHolding{
+						AccountID:        acct.ID,
+						SecurityID:       secID,
+						InstitutionPrice: pos.Price,
+						Currency:         currency,
+					},
+					multiplier: multiplier,
+				}
+				aggregated[key] = aggregate
+				holdingOrder = append(holdingOrder, key)
+			}
+			aggregate.holding.Quantity += pos.Units
+			aggregate.holding.InstitutionValue += value
+			if pos.CostBasis != nil {
+				total := *pos.CostBasis * pos.Units * multiplier
+				if aggregate.holding.CostBasis == nil {
+					aggregate.holding.CostBasis = new(float64)
+				}
+				*aggregate.holding.CostBasis += total
+			}
 		}
+	}
+	for _, key := range holdingOrder {
+		aggregate := aggregated[key]
+		if aggregate.holding.Quantity != 0 && aggregate.multiplier != 0 {
+			aggregate.holding.InstitutionPrice = aggregate.holding.InstitutionValue / (aggregate.holding.Quantity * aggregate.multiplier)
+		}
+		out.Holdings = append(out.Holdings, aggregate.holding)
 	}
 	return out, nil
 }
@@ -335,6 +390,20 @@ func mapSnapTradeAccountType(kind string) string {
 	}
 }
 
+func mapSnapTradeTransactions(providerItemID, providerAccountID, defaultCurrency string, txs []SnapTradeTransaction) []Transaction {
+	mapped := make([]Transaction, 0, len(txs))
+	fallbackOccurrences := map[string]int{}
+	for i := range txs {
+		tx := mapSnapTradeTransaction(providerItemID, providerAccountID, defaultCurrency, &txs[i])
+		if txs[i].ID == "" {
+			fallbackOccurrences[tx.ProviderTransactionID]++
+			tx.ProviderTransactionID = fmt.Sprintf("%s:occurrence:%d", tx.ProviderTransactionID, fallbackOccurrences[tx.ProviderTransactionID])
+		}
+		mapped = append(mapped, tx)
+	}
+	return mapped
+}
+
 func mapSnapTradeTransaction(providerItemID, providerAccountID, defaultCurrency string, tx *SnapTradeTransaction) Transaction {
 	date := tx.Date
 	if len(date) >= 10 {
@@ -362,7 +431,10 @@ func mapSnapTradeTransaction(providerItemID, providerAccountID, defaultCurrency 
 	}
 	txID := tx.ID
 	if txID == "" {
-		txID = fmt.Sprintf("%s:%s:%.2f:%s", providerAccountID, date, tx.Amount, name)
+		txID = fmt.Sprintf(
+			"%q|%q|%q|%q|%q|%.12g|%.12g|%.12g|%.12g|%.12g",
+			providerAccountID, date, tx.Type, tx.Symbol, name, tx.Amount, tx.Price, tx.Units, tx.Fee, tx.FXRate,
+		)
 	}
 	return Transaction{
 		ProviderItemID:        providerItemID,
@@ -375,6 +447,30 @@ func mapSnapTradeTransaction(providerItemID, providerAccountID, defaultCurrency 
 		ProviderCategory:      category,
 		Currency:              currency,
 	}
+}
+
+func snapTradeTransactionWatermark(accounts []SnapTradeAccount) string {
+	if len(accounts) == 0 {
+		return ""
+	}
+	watermark := ""
+	for i := range accounts {
+		completed := accounts[i].TransactionsInitialSyncCompleted
+		if completed == nil || !*completed {
+			return ""
+		}
+		date := accounts[i].TransactionsLastSuccessfulSync
+		if len(date) != len("2006-01-02") {
+			return ""
+		}
+		if _, err := time.Parse("2006-01-02", date); err != nil {
+			return ""
+		}
+		if watermark == "" || date < watermark {
+			watermark = date
+		}
+	}
+	return watermark
 }
 
 // snapTradeStartDate subtracts a 7-day overlap window from the stored cursor date

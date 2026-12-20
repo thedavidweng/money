@@ -146,6 +146,56 @@ providers: {}
 	}
 }
 
+func TestConfigureSnapTradeStoresOptionalUserSecretInEnv(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.yaml")
+	key := base64.RawURLEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	if err := os.WriteFile(configPath, []byte(`
+database:
+  path: ./money.db
+  encryption_key: "env:MONEY_DB_ENCRYPTION_KEY"
+providers: {}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("MONEY_DB_ENCRYPTION_KEY="+key+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := ConfigureProvider(configPath, "default", SnapTradeSpec, map[string]string{
+		"client_id":    "client",
+		"consumer_key": "consumer",
+		"user_secret":  "user-secret-value",
+	}, map[string]string{"user_id": "user"}, false)
+	if err != nil {
+		t.Fatalf("ConfigureProvider: %v", err)
+	}
+	if result.KeysWritten != 3 {
+		t.Fatalf("KeysWritten = %d, want 3", result.KeysWritten)
+	}
+	configContent, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(configContent), "user-secret-value") || !strings.Contains(string(configContent), "user_secret: env:SNAPTRADE_USER_SECRET") {
+		t.Fatalf("config did not use an env reference for user_secret:\n%s", configContent)
+	}
+	envContent, err := os.ReadFile(filepath.Join(dir, ".env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(envContent), "SNAPTRADE_USER_SECRET=user-secret-value") {
+		t.Fatalf("env file missing user secret:\n%s", envContent)
+	}
+	cfg, err := Load(Options{ConfigPath: configPath, Env: map[string]string{}})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Providers["snaptrade"].Fields["user_secret"] != "user-secret-value" {
+		t.Fatalf("resolved user_secret = %q", cfg.Providers["snaptrade"].Fields["user_secret"])
+	}
+}
+
 func TestLoadProviderConfigIgnoresUnrelatedProviderEnvErrors(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.yaml")

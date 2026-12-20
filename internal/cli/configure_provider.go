@@ -81,7 +81,7 @@ func runInteractiveProviderConfigure(state *runtimeState, stdout io.Writer, prov
 	force, _ := cmd.Flags().GetBool("force")
 	secrets := map[string]string{}
 	options := map[string]string{}
-	for _, field := range spec.SecretFields {
+	for _, field := range spec.AllSecretFields() {
 		val, _ := cmd.Flags().GetString(strings.ReplaceAll(field, "_", "-"))
 		secrets[field] = val
 	}

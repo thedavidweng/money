@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -81,10 +82,24 @@ providers: {}
 }
 
 type ProviderSpec struct {
-	Name           string
-	SecretFields   []string          // written to .env
-	OptionalFields map[string]string // field -> default value, written to config.yaml
-	HelpURL        string            // URL where users can obtain API credentials
+	Name                 string
+	SecretFields         []string          // required secrets written to .env
+	OptionalSecretFields map[string]bool   // optional secrets written to .env when provided
+	OptionalFields       map[string]string // field -> default value, written to config.yaml
+	HelpURL              string            // URL where users can obtain API credentials
+}
+
+func (s ProviderSpec) AllSecretFields() []string {
+	optional := make([]string, 0, len(s.OptionalSecretFields))
+	for field := range s.OptionalSecretFields {
+		optional = append(optional, field)
+	}
+	sort.Strings(optional)
+	return append(append([]string(nil), s.SecretFields...), optional...)
+}
+
+func (s ProviderSpec) IsOptionalSecretField(field string) bool {
+	return s.OptionalSecretFields[field]
 }
 
 var PlaidSpec = ProviderSpec{
@@ -112,11 +127,11 @@ var BridgeSpec = ProviderSpec{
 }
 
 var SnapTradeSpec = ProviderSpec{
-	Name:         "snaptrade",
-	SecretFields: []string{"client_id", "consumer_key"},
+	Name:                 "snaptrade",
+	SecretFields:         []string{"client_id", "consumer_key"},
+	OptionalSecretFields: map[string]bool{"user_secret": true},
 	OptionalFields: map[string]string{
-		"user_id":     "",
-		"user_secret": "",
+		"user_id": "",
 	},
 	HelpURL: "https://dashboard.snaptrade.com/",
 }
@@ -162,13 +177,17 @@ func ConfigureProvider(configPath, profile string, spec ProviderSpec, secrets, o
 
 	keysWritten := 0
 	var conflicts []string
-	for _, field := range spec.SecretFields {
+	for _, field := range spec.AllSecretFields() {
+		secret := secrets[field]
+		if secret == "" && spec.IsOptionalSecretField(field) {
+			continue
+		}
 		envVar := providerEnvVar(spec.Name, field)
 		if !force && existing[envVar] != "" {
 			conflicts = append(conflicts, envVar)
 			continue
 		}
-		envLines = setEnvLine(envLines, envVar, secrets[field])
+		envLines = setEnvLine(envLines, envVar, secret)
 		keysWritten++
 	}
 	if len(conflicts) > 0 {
@@ -180,7 +199,7 @@ func ConfigureProvider(configPath, profile string, spec ProviderSpec, secrets, o
 		return result, fmt.Errorf("write env file: %w", err)
 	}
 
-	if err := updateProviderConfig(configPath, spec, options); err != nil {
+	if err := updateProviderConfig(configPath, spec, secrets, options); err != nil {
 		return result, err
 	}
 
@@ -193,7 +212,7 @@ func ProviderCredentialConflicts(configPath, profile string, spec ProviderSpec) 
 		return nil, "", err
 	}
 	existing, _ := readDotEnv(meta.EnvPath)
-	for _, field := range spec.SecretFields {
+	for _, field := range spec.AllSecretFields() {
 		envVar := providerEnvVar(spec.Name, field)
 		if existing[envVar] != "" {
 			conflicts = append(conflicts, envVar)
@@ -222,7 +241,7 @@ func setEnvLine(lines []string, key, value string) []string {
 	return lines
 }
 
-func updateProviderConfig(configPath string, spec ProviderSpec, options map[string]string) error {
+func updateProviderConfig(configPath string, spec ProviderSpec, secrets, options map[string]string) error {
 	content, err := os.ReadFile(configPath)
 	if err != nil {
 		return fmt.Errorf("read config for update: %w", err)
@@ -243,6 +262,11 @@ func updateProviderConfig(configPath string, spec ProviderSpec, options map[stri
 	for _, field := range spec.SecretFields {
 		providerBlock[field] = "env:" + providerEnvVar(spec.Name, field)
 	}
+	for field := range spec.OptionalSecretFields {
+		if secrets[field] != "" {
+			providerBlock[field] = "env:" + providerEnvVar(spec.Name, field)
+		}
+	}
 	for field, defaultVal := range spec.OptionalFields {
 		val := options[field]
 		if val == "" {
@@ -257,6 +281,11 @@ func updateProviderConfig(configPath string, spec ProviderSpec, options map[stri
 	// updateProviderConfig silently drops them when building a fresh block.
 	if existing, ok := providers[spec.Name].(map[string]any); ok {
 		for k, v := range existing {
+			if spec.IsOptionalSecretField(k) {
+				if text, ok := v.(string); !ok || !strings.HasPrefix(text, "env:") {
+					continue
+				}
+			}
 			if _, exists := providerBlock[k]; !exists {
 				providerBlock[k] = v
 			}
