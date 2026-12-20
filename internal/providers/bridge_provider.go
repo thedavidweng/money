@@ -88,14 +88,8 @@ func (p bridgeProvider) Name() string {
 }
 
 func (p bridgeProvider) ValidateConfig(ctx context.Context) []ConfigDiagnostic {
-	for _, field := range []string{"client_id", "client_secret"} {
-		if p.cfg.Fields == nil || p.cfg.Fields[field] == "" {
-			return []ConfigDiagnostic{{
-				Code:     "PROVIDER_CREDENTIALS_MISSING",
-				Message:  "bridge credentials are missing.",
-				Severity: "warn",
-			}}
-		}
+	if diagnostics := requiredCredentialsDiagnostic(p.cfg, "bridge", "client_id", "client_secret"); diagnostics != nil {
+		return diagnostics
 	}
 	if p.cfg.Fields["user_email"] == "" {
 		return []ConfigDiagnostic{{

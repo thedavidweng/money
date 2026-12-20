@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/thedavidweng/money/internal/providers"
@@ -63,14 +64,13 @@ func Sync(ctx context.Context, target store.Store, registry Registry, options Op
 		return Result{Warnings: []Warning{{Code: "NO_LINKED_PROVIDER_ITEMS", Message: "No linked Provider Items found."}}}, nil
 	}
 
-	result := Result{Items: []ItemResult{}, Warnings: []Warning{}}
+	itemResults := syncItemsParallel(ctx, target, registry, linkedItems, options.StartDate, options.EndDate)
+	result := Result{Items: itemResults, Warnings: []Warning{}}
 	var failed bool
-	for i := range linkedItems {
-		itemResult := syncOne(ctx, target, registry, &linkedItems[i], options.StartDate, options.EndDate)
-		if itemResult.Status == "error" {
+	for i := range itemResults {
+		if itemResults[i].Status == "error" {
 			failed = true
 		}
-		result.Items = append(result.Items, itemResult)
 	}
 	if failed {
 		return result, PartialFailure{Result: result}
@@ -78,7 +78,10 @@ func Sync(ctx context.Context, target store.Store, registry Registry, options Op
 	return result, nil
 }
 
-func syncOne(ctx context.Context, target store.Store, registry Registry, linked *store.LinkedItem, startDate, endDate string) ItemResult {
+func syncOne(ctx context.Context, target store.Store, registry Registry, linked *store.LinkedItem, startDate, endDate string, gate *securityWriteGate) ItemResult {
+	if gate != nil {
+		defer close(gate.done)
+	}
 	started := time.Now().UTC().Format(time.RFC3339)
 	itemResult := ItemResult{Provider: linked.Provider, ProviderItemID: linked.ID, Status: "ok"}
 	provider, ok := registry.Get(linked.Provider)
@@ -127,11 +130,37 @@ func syncOne(ctx context.Context, target store.Store, registry Registry, linked 
 		}
 	}
 
-	// Sync investment holdings if provider supports them and the item has the product.
-	if holder, ok := provider.(providers.HoldingQuerier); ok && hasProduct(linked.Products, "investments") {
-		holdings, err := holder.QueryHoldings(ctx, &providerItem)
-		if err != nil {
-			classified := providers.ClassifyProviderError(linked.Provider, err)
+	// Overlap independent holdings and liabilities product reads before serializing store writes.
+	holder, wantsHoldings := provider.(providers.HoldingQuerier)
+	wantsHoldings = wantsHoldings && hasProduct(linked.Products, "investments")
+	liabilityQuerier, wantsLiabilities := provider.(providers.LiabilityQuerier)
+	wantsLiabilities = wantsLiabilities && hasProduct(linked.Products, "liabilities")
+	var holdings providers.InvestmentHoldings
+	var holdingsErr error
+	var liabilities providers.Liabilities
+	var liabilitiesErr error
+	switch {
+	case wantsHoldings && wantsLiabilities:
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			holdings, holdingsErr = holder.QueryHoldings(ctx, &providerItem)
+		}()
+		go func() {
+			defer wg.Done()
+			liabilities, liabilitiesErr = liabilityQuerier.QueryLiabilities(ctx, providerItem)
+		}()
+		wg.Wait()
+	case wantsHoldings:
+		holdings, holdingsErr = holder.QueryHoldings(ctx, &providerItem)
+	case wantsLiabilities:
+		liabilities, liabilitiesErr = liabilityQuerier.QueryLiabilities(ctx, providerItem)
+	}
+
+	if wantsHoldings {
+		if holdingsErr != nil {
+			classified := providers.ClassifyProviderError(linked.Provider, holdingsErr)
 			return failItem(ctx, target, &itemResult, started, classified.Code, "holdings sync failed: "+classified.Message)
 		}
 		for i := range holdings.Accounts {
@@ -141,6 +170,9 @@ func syncOne(ctx context.Context, target store.Store, registry Registry, linked 
 		}
 		if err := target.ClearHoldings(ctx, linked.ID); err != nil {
 			return failItem(ctx, target, &itemResult, started, "CLEAR_HOLDINGS_FAILED", err.Error())
+		}
+		if gate != nil && gate.wait != nil {
+			<-gate.wait
 		}
 		for i := range holdings.Securities {
 			if err := target.UpsertSecurity(ctx, &holdings.Securities[i]); err != nil {
@@ -154,11 +186,9 @@ func syncOne(ctx context.Context, target store.Store, registry Registry, linked 
 		}
 	}
 
-	// Sync liabilities if provider supports them and the item has the product.
-	if liabilityQuerier, ok := provider.(providers.LiabilityQuerier); ok && hasProduct(linked.Products, "liabilities") {
-		liabilities, err := liabilityQuerier.QueryLiabilities(ctx, providerItem)
-		if err != nil {
-			classified := providers.ClassifyProviderError(linked.Provider, err)
+	if wantsLiabilities {
+		if liabilitiesErr != nil {
+			classified := providers.ClassifyProviderError(linked.Provider, liabilitiesErr)
 			return failItem(ctx, target, &itemResult, started, classified.Code, "liabilities sync failed: "+classified.Message)
 		}
 		if err := target.ClearLiabilities(ctx, linked.ID); err != nil {
