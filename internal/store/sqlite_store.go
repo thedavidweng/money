@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -197,7 +198,7 @@ func (s *SQLiteStore) recordMigration(ctx context.Context, exec sqlExecer, migra
 }
 
 func migrationChecksum(sqlText string) string {
-	sum := sha256.Sum256([]byte(sqlText))
+	sum := sha256.Sum256([]byte(strings.ReplaceAll(sqlText, "\r\n", "\n")))
 	return hex.EncodeToString(sum[:])
 }
 

@@ -188,3 +188,9 @@ func TestSQLiteStoreMigrationsAreVersionedAndIdempotent(t *testing.T) {
 		t.Fatalf("rerun migrations: %v", err)
 	}
 }
+
+func TestMigrationChecksumNormalizesLineEndings(t *testing.T) {
+	if migrationChecksum("one\r\ntwo\r\n") != migrationChecksum("one\ntwo\n") {
+		t.Fatal("migration checksum differs for CRLF and LF SQL")
+	}
+}
