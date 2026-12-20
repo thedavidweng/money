@@ -45,7 +45,7 @@ func newSyncCommand(ctx context.Context, state *runtimeState, stdout io.Writer) 
 	}
 	cmd.Flags().StringVar(&providerName, "provider", "", "sync only one provider")
 	_ = cmd.RegisterFlagCompletionFunc("provider", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		return []string{"plaid", "bridge"}, cobra.ShellCompDirectiveNoFileComp
+		return []string{"plaid", "bridge", "snaptrade"}, cobra.ShellCompDirectiveNoFileComp
 	})
 	cmd.Flags().StringVar(&providerItemID, "provider-item", "", "sync only one provider item")
 	cmd.Flags().StringVar(&startDate, "start-date", "", "backfill transactions from this date (YYYY-MM-DD); requires --end-date")
