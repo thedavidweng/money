@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.5.0](https://github.com/thedavidweng/money/compare/v0.4.6...v0.5.0) (2026-12-20)
+
+
+### Features
+
+* **plaid:** implement QueryHoldings for investments sync ([#85](https://github.com/thedavidweng/money/issues/85)) ([3475f9b](https://github.com/thedavidweng/money/commit/3475f9bdb9a6cd69d28d6660c8ed14e25b7b80a7))
+* **snaptrade:** add SnapTrade provider adapter ([#86](https://github.com/thedavidweng/money/issues/86)) ([136020c](https://github.com/thedavidweng/money/commit/136020cbe9e9c7c503b072ff13c505f70776d14a))
+
 ## [0.4.6](https://github.com/thedavidweng/money/compare/v0.4.5...v0.4.6) (2026-12-13)
 
 
