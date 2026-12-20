@@ -2,10 +2,8 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/thedavidweng/money/internal/core"
 )
@@ -102,34 +100,10 @@ LIMIT ? OFFSET ?`, args...)
 
 	transactions := []core.Transaction{}
 	for rows.Next() {
-		var tx core.Transaction
-		var authorizedDate, datetimeValue, authorizedDatetime sql.NullString
-		var categoryID, categoryName, providerCategory, providerSubcategory sql.NullString
-		var note, recurringID sql.NullString
-		var provider, providerItemID, providerExternalItemID, institutionID, providerAccountID, providerTransactionID sql.NullString
-		var importSourceID, importBatchID sql.NullString
-		if err := rows.Scan(
-			&tx.ID, &tx.AccountID, &tx.Date, &authorizedDate, &datetimeValue, &authorizedDatetime,
-			&tx.AmountMinorUnits, &tx.Currency, &tx.Name, &tx.MerchantName,
-			&categoryID, &categoryName, &tx.CategorySource, &providerCategory, &providerSubcategory,
-			&tx.Pending, &tx.Removed, &tx.NeedsReview, &note, &recurringID, &tx.LastChangedAt,
-			&tx.Source.Kind, &provider, &providerItemID, &providerExternalItemID,
-			&institutionID, &providerAccountID, &providerTransactionID,
-			&importSourceID, &importBatchID, &tx.AccountName,
-		); err != nil {
+		tx, err := scanTransactionRow(rows)
+		if err != nil {
 			return nil, err
 		}
-		tx.AuthorizedDate = stringPtr(authorizedDate)
-		tx.Datetime = stringPtr(datetimeValue)
-		tx.AuthorizedDatetime = stringPtr(authorizedDatetime)
-		tx.Amount = core.FormatMinorUnits(tx.AmountMinorUnits, tx.Currency)
-		tx.CategoryID = stringPtr(categoryID)
-		tx.CategoryName = stringPtr(categoryName)
-		tx.ProviderCategory = stringPtr(providerCategory)
-		tx.ProviderSubcategory = stringPtr(providerSubcategory)
-		tx.Note = stringPtr(note)
-		tx.RecurringTransactionID = stringPtr(recurringID)
-		tx.Source = source(tx.Source.Kind, provider, providerItemID, providerExternalItemID, institutionID, providerAccountID, providerTransactionID, importSourceID, importBatchID)
 		transactions = append(transactions, tx)
 	}
 	if err := rows.Err(); err != nil {
@@ -194,62 +168,9 @@ ORDER BY t.name ASC, t.id ASC`, strings.Join(placeholders, ","))
 }
 
 func (s *SQLiteStore) UpsertImportedTransaction(ctx context.Context, tx *core.Transaction, sourceRowHash string) (inserted bool, possibleDuplicateIDs []string, err error) {
-	now := time.Now().UTC().Format(time.RFC3339)
-	lastChanged := tx.LastChangedAt
-	if lastChanged == "" {
-		lastChanged = now
-	}
-	_, err = s.db.ExecContext(ctx, `
-INSERT INTO transactions (
-  id, account_id, source_kind, import_source_id, import_batch_id, source_row_hash,
-  date, amount_minor_units, currency, name, merchant_name,
-  category_id, category_name, category_source, provider_category, provider_subcategory,
-  pending, removed, needs_review, note, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, NULLIF(?, ''), NULLIF(?, ''), ?, 0, 0, NULLIF(?, ''), ?, ?)`,
-		tx.ID, tx.AccountID, tx.Source.Kind,
-		nullString(tx.Source.ImportSourceID), nullString(tx.Source.ImportBatchID), sourceRowHash,
-		tx.Date, tx.AmountMinorUnits, tx.Currency, tx.Name, nullString(&tx.MerchantName),
-		nullString(tx.CategoryID), nullString(tx.CategoryName), tx.CategorySource,
-		nullString(tx.ProviderCategory), nullString(tx.ProviderSubcategory),
-		boolInt(tx.Pending), nullString(tx.Note), now, lastChanged)
+	insertedRows, duplicates, err := s.UpsertImportedTransactions(ctx, []core.Transaction{*tx}, []string{sourceRowHash})
 	if err != nil {
-		if isUniqueConstraintError(err) {
-			return false, nil, nil // same-batch duplicate, skipped
-		}
 		return false, nil, err
 	}
-
-	possibleDups, err := s.findPossibleDuplicates(ctx, tx)
-	return true, possibleDups, err
-}
-
-func (s *SQLiteStore) findPossibleDuplicates(ctx context.Context, tx *core.Transaction) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT id FROM transactions
-WHERE account_id = ? AND date = ? AND amount_minor_units = ? AND id != ?
-  AND (import_source_id IS DISTINCT FROM ? OR import_batch_id IS DISTINCT FROM ?)
-LIMIT 5`,
-		tx.AccountID, tx.Date, tx.AmountMinorUnits, tx.ID,
-		nullString(tx.Source.ImportSourceID), nullString(tx.Source.ImportBatchID))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
-}
-
-func isUniqueConstraintError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "unique constraint failed") || strings.Contains(msg, "constraint violation")
+	return insertedRows[0], duplicates[0], nil
 }
