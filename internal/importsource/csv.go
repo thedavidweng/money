@@ -63,27 +63,32 @@ func (c *CSVImporter) Import(ctx context.Context, store ImportStore, batchID str
 	var result Result
 	accountsByName := make(map[string]core.Account)
 	source := importProvenance("csv", batchID)
+	batchStore, useBatchStore := store.(BatchImportStore)
 	txs := make([]core.Transaction, 0, importStoreBatchSize)
 	rowHashes := make([]string, 0, importStoreBatchSize)
 	chunkFirstRow := 0
+
+	recordOutcome := func(txID string, inserted bool, possibleDuplicates []string) {
+		if !inserted {
+			result.DuplicatesSkipped++
+			return
+		}
+		result.TransactionsImported++
+		if len(possibleDuplicates) > 0 {
+			result.PossibleDuplicates = append(result.PossibleDuplicates, txID)
+		}
+	}
 
 	flush := func() error {
 		if len(txs) == 0 {
 			return nil
 		}
-		inserted, possibleDuplicates, err := upsertImportedTransactions(ctx, store, txs, rowHashes)
+		inserted, possibleDuplicates, err := upsertImportedTransactionBatch(ctx, batchStore, txs, rowHashes)
 		if err != nil {
 			return fmt.Errorf("upsert transaction row %d: %w", chunkFirstRow, err)
 		}
 		for i, wasInserted := range inserted {
-			if !wasInserted {
-				result.DuplicatesSkipped++
-				continue
-			}
-			result.TransactionsImported++
-			if len(possibleDuplicates[i]) > 0 {
-				result.PossibleDuplicates = append(result.PossibleDuplicates, txs[i].ID)
-			}
+			recordOutcome(txs[i].ID, wasInserted, possibleDuplicates[i])
 		}
 		txs = txs[:0]
 		rowHashes = rowHashes[:0]
@@ -124,7 +129,7 @@ func (c *CSVImporter) Import(ctx context.Context, store ImportStore, batchID str
 		if len(txs) == 0 {
 			chunkFirstRow = record.rowNumber
 		}
-		txs = append(txs, core.Transaction{
+		tx := core.Transaction{
 			ID:               txID,
 			AccountID:        acc.ID,
 			Date:             record.date,
@@ -133,7 +138,16 @@ func (c *CSVImporter) Import(ctx context.Context, store ImportStore, batchID str
 			Name:             record.name,
 			CategorySource:   "none",
 			Source:           source,
-		})
+		}
+		if !useBatchStore {
+			inserted, possibleDuplicates, err := store.UpsertImportedTransaction(ctx, &tx, record.rowHash)
+			if err != nil {
+				return result, fmt.Errorf("upsert transaction row %d: %w", record.rowNumber, err)
+			}
+			recordOutcome(tx.ID, inserted, possibleDuplicates)
+			continue
+		}
+		txs = append(txs, tx)
 		rowHashes = append(rowHashes, record.rowHash)
 		if len(txs) == importStoreBatchSize {
 			if err := flush(); err != nil {

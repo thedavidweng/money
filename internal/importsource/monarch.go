@@ -61,23 +61,28 @@ func (m *MonarchImporter) Import(ctx context.Context, store ImportStore, batchID
 		result.AccountsImported++
 	}
 
+	batchStore, useBatchStore := store.(BatchImportStore)
 	txs := make([]core.Transaction, 0, importStoreBatchSize)
 	rowHashes := make([]string, 0, importStoreBatchSize)
+	recordOutcome := func(inserted bool, possibleDuplicates []string) {
+		if inserted {
+			result.TransactionsImported++
+		} else {
+			result.DuplicatesSkipped++
+		}
+		result.PossibleDuplicates = append(result.PossibleDuplicates, possibleDuplicates...)
+	}
+
 	flush := func() error {
 		if len(txs) == 0 {
 			return nil
 		}
-		inserted, possibleDuplicates, err := upsertImportedTransactions(ctx, store, txs, rowHashes)
+		inserted, possibleDuplicates, err := upsertImportedTransactionBatch(ctx, batchStore, txs, rowHashes)
 		if err != nil {
 			return ImportError{Code: "TRANSACTION_WRITE_FAILED", Message: err.Error()}
 		}
 		for i, wasInserted := range inserted {
-			if wasInserted {
-				result.TransactionsImported++
-			} else {
-				result.DuplicatesSkipped++
-			}
-			result.PossibleDuplicates = append(result.PossibleDuplicates, possibleDuplicates[i]...)
+			recordOutcome(wasInserted, possibleDuplicates[i])
 		}
 		txs = txs[:0]
 		rowHashes = rowHashes[:0]
@@ -110,6 +115,14 @@ func (m *MonarchImporter) Import(ctx context.Context, store ImportStore, batchID
 		}
 		if mt.Category != "" {
 			tx.CategoryName = &mt.Category
+		}
+		if !useBatchStore {
+			inserted, possibleDuplicates, err := store.UpsertImportedTransaction(ctx, &tx, mt.RowHash)
+			if err != nil {
+				return result, ImportError{Code: "TRANSACTION_WRITE_FAILED", Message: err.Error()}
+			}
+			recordOutcome(inserted, possibleDuplicates)
+			continue
 		}
 		txs = append(txs, tx)
 		rowHashes = append(rowHashes, mt.RowHash)

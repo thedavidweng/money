@@ -66,6 +66,23 @@ func TestMonarchImporter_Import_CaseInsensitiveTopLevelKeys(t *testing.T) {
 	}
 }
 
+func TestMonarchImporter_Import_SingularFallbackWritesRowsBeforeUnknownAccount(t *testing.T) {
+	input := `{"accounts":[{"id":"m_acc","name":"Bank","type":"CHECKING","subtype":"","balance":100,"currency":"USD"}],"transactions":[{"id":"m_tx1","account_id":"m_acc","date":"2026-05-01","amount":-1,"currency":"USD","name":"Test","merchant_name":"Test","category":"","pending":false},{"id":"m_tx2","account_id":"missing","date":"2026-05-01","amount":-2,"currency":"USD","name":"Test 2","merchant_name":"Test","category":"","pending":false}]}`
+	store := &countingSingularStore{mockImportStore: mockImportStore{inserted: true}}
+
+	result, err := (&MonarchImporter{}).Import(context.Background(), store, "batch1", strings.NewReader(input))
+	importErr, ok := err.(ImportError)
+	if !ok || importErr.Code != "UNKNOWN_ACCOUNT" {
+		t.Fatalf("err = %v, want UNKNOWN_ACCOUNT", err)
+	}
+	if result.TransactionsImported != 1 {
+		t.Fatalf("TransactionsImported = %d, want 1", result.TransactionsImported)
+	}
+	if len(store.transactions) != 1 {
+		t.Fatalf("transactions written = %d, want 1", len(store.transactions))
+	}
+}
+
 func TestMonarchImporter_ImportFullFlowWithAccountsAndTransactions(t *testing.T) {
 	json := `{
 		"accounts": [
