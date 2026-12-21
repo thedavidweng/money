@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.6.0](https://github.com/thedavidweng/money/compare/v0.5.0...v0.6.0) (2026-12-21)
+
+
+### Features
+
+* **store:** batch writes and versioned migrations ([#93](https://github.com/thedavidweng/money/issues/93)) ([07d5c6e](https://github.com/thedavidweng/money/commit/07d5c6ebe912c3b140947a68de16af958ed232a5))
+
+
+### Bug Fixes
+
+* **plaid:** sync investment transactions ([#94](https://github.com/thedavidweng/money/issues/94)) ([d18e745](https://github.com/thedavidweng/money/commit/d18e7455989e13356dc665e084c072e015cb19d9))
+
+
+### Performance
+
+* **cli,core:** fast money formatting, streaming table renderer, link command split ([#90](https://github.com/thedavidweng/money/issues/90)) ([e7222c3](https://github.com/thedavidweng/money/commit/e7222c32b6ad5cbe2db631bb7987c13d7950b5ec))
+* **import:** compact parsing and batch upsert fast path ([#92](https://github.com/thedavidweng/money/issues/92)) ([1c31e09](https://github.com/thedavidweng/money/commit/1c31e094e3b7ac4982f6afd4511bb3341f126926))
+* **providers,syncer:** parallelize provider sync and split clients ([#89](https://github.com/thedavidweng/money/issues/89)) ([7310723](https://github.com/thedavidweng/money/commit/7310723e2990069ea95c19739a201351cb26adeb))
+
 ## [0.5.0](https://github.com/thedavidweng/money/compare/v0.4.6...v0.5.0) (2026-12-20)
 
 
