@@ -152,6 +152,28 @@ func (c PlaidClient) GetTransactions(ctx context.Context, accessToken, startDate
 	return all, nil
 }
 
+func (c PlaidClient) GetInvestmentTransactions(ctx context.Context, accessToken, startDate, endDate string) ([]plaid.InvestmentTransaction, error) {
+	request := plaid.NewInvestmentsTransactionsGetRequest(accessToken, startDate, endDate)
+	request.Options = plaid.NewInvestmentsTransactionsGetRequestOptions()
+	request.Options.SetCount(500)
+	var transactions []plaid.InvestmentTransaction
+	for {
+		request.Options.SetOffset(int32(len(transactions)))
+		response, httpResponse, err := c.APIClient.PlaidApi.InvestmentsTransactionsGet(ctx).InvestmentsTransactionsGetRequest(*request).Execute()
+		if err != nil {
+			return nil, wrapPlaidError(httpResponse, err)
+		}
+		page := response.GetInvestmentTransactions()
+		transactions = append(transactions, page...)
+		if len(transactions) >= int(response.GetTotalInvestmentTransactions()) {
+			return transactions, nil
+		}
+		if len(page) == 0 {
+			return nil, fmt.Errorf("plaid investment transaction pagination stalled at offset %d", len(transactions))
+		}
+	}
+}
+
 func (c PlaidClient) GetHoldings(ctx context.Context, accessToken string) (plaid.InvestmentsHoldingsGetResponse, error) {
 	request := plaid.NewInvestmentsHoldingsGetRequest(accessToken)
 	response, httpResponse, err := c.APIClient.PlaidApi.InvestmentsHoldingsGet(ctx).InvestmentsHoldingsGetRequest(*request).Execute()
