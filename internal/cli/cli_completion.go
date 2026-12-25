@@ -7,6 +7,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/thedavidweng/money/internal/core"
 	"github.com/thedavidweng/money/internal/store"
 )
 
@@ -78,79 +79,56 @@ PowerShell:
 
 type idCompletionFunc func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective)
 
-func budgetIDCompletion(ctx context.Context, state *runtimeState) idCompletionFunc {
-	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		activeStore, err := requireStore(state)
-		if err != nil {
-			return nil, cobra.ShellCompDirectiveNoFileComp
-		}
-		budgets, err := activeStore.ListBudgets(ctx)
-		if err != nil {
-			return nil, cobra.ShellCompDirectiveNoFileComp
-		}
-		var ids []string
-		for i := range budgets {
-			b := &budgets[i]
-			ids = append(ids, b.ID+"\t"+b.Name)
-		}
-		return ids, cobra.ShellCompDirectiveNoFileComp
-	}
+func registerStaticFlagCompletion(cmd *cobra.Command, flagName string, values ...string) {
+	_ = cmd.RegisterFlagCompletionFunc(flagName, func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		return values, cobra.ShellCompDirectiveNoFileComp
+	})
 }
 
-func budgetCategoryIDCompletion(ctx context.Context, state *runtimeState) idCompletionFunc {
+func storeCompletion[T any](ctx context.Context, state *runtimeState, list func(store.Store, context.Context) ([]T, error), collect func([]string, *T) []string) idCompletionFunc {
 	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		activeStore, err := requireStore(state)
 		if err != nil {
 			return nil, cobra.ShellCompDirectiveNoFileComp
 		}
-		budgets, err := activeStore.ListBudgets(ctx)
-		if err != nil {
-			return nil, cobra.ShellCompDirectiveNoFileComp
-		}
-		var ids []string
-		for i := range budgets {
-			b := &budgets[i]
-			for j := range b.Categories {
-				bc := &b.Categories[j]
-				ids = append(ids, bc.ID+"\t"+bc.Name+" ("+b.Name+")")
-			}
-		}
-		return ids, cobra.ShellCompDirectiveNoFileComp
-	}
-}
-
-func ruleIDCompletion(ctx context.Context, state *runtimeState) idCompletionFunc {
-	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		activeStore, err := requireStore(state)
-		if err != nil {
-			return nil, cobra.ShellCompDirectiveNoFileComp
-		}
-		rules, err := activeStore.ListRules(ctx)
-		if err != nil {
-			return nil, cobra.ShellCompDirectiveNoFileComp
-		}
-		var ids []string
-		for i := range rules {
-			ids = append(ids, rules[i].ID+"\t"+rules[i].Name)
-		}
-		return ids, cobra.ShellCompDirectiveNoFileComp
-	}
-}
-
-func providerItemIDCompletion(ctx context.Context, state *runtimeState) idCompletionFunc {
-	return func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		activeStore, err := requireStore(state)
-		if err != nil {
-			return nil, cobra.ShellCompDirectiveNoFileComp
-		}
-		items, err := activeStore.ListProviderItems(ctx, store.ProviderItemQuery{})
+		items, err := list(activeStore, ctx)
 		if err != nil {
 			return nil, cobra.ShellCompDirectiveNoFileComp
 		}
 		var ids []string
 		for i := range items {
-			ids = append(ids, items[i].ID+"\t"+items[i].Provider+": "+items[i].InstitutionID)
+			ids = collect(ids, &items[i])
 		}
 		return ids, cobra.ShellCompDirectiveNoFileComp
 	}
+}
+
+func budgetIDCompletion(ctx context.Context, state *runtimeState) idCompletionFunc {
+	return storeCompletion(ctx, state, store.Store.ListBudgets, func(ids []string, budget *core.Budget) []string {
+		return append(ids, budget.ID+"\t"+budget.Name)
+	})
+}
+
+func budgetCategoryIDCompletion(ctx context.Context, state *runtimeState) idCompletionFunc {
+	return storeCompletion(ctx, state, store.Store.ListBudgets, func(ids []string, budget *core.Budget) []string {
+		for i := range budget.Categories {
+			category := &budget.Categories[i]
+			ids = append(ids, category.ID+"\t"+category.Name+" ("+budget.Name+")")
+		}
+		return ids
+	})
+}
+
+func ruleIDCompletion(ctx context.Context, state *runtimeState) idCompletionFunc {
+	return storeCompletion(ctx, state, store.Store.ListRules, func(ids []string, rule *core.Rule) []string {
+		return append(ids, rule.ID+"\t"+rule.Name)
+	})
+}
+
+func providerItemIDCompletion(ctx context.Context, state *runtimeState) idCompletionFunc {
+	return storeCompletion(ctx, state, func(activeStore store.Store, ctx context.Context) ([]store.LinkedItem, error) {
+		return activeStore.ListProviderItems(ctx, store.ProviderItemQuery{})
+	}, func(ids []string, item *store.LinkedItem) []string {
+		return append(ids, item.ID+"\t"+item.Provider+": "+item.InstitutionID)
+	})
 }

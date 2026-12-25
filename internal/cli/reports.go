@@ -38,9 +38,7 @@ func newCashflowCommand(ctx context.Context, state *runtimeState, stdout io.Writ
 	cmd.Flags().StringVar(&fromDate, "from", "", "start date (YYYY-MM-DD)")
 	cmd.Flags().StringVar(&toDate, "to", "", "end date (YYYY-MM-DD)")
 	cmd.Flags().StringVar(&period, "period", "monthly", "grouping period: monthly or yearly")
-	_ = cmd.RegisterFlagCompletionFunc("period", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		return []string{"monthly", "yearly"}, cobra.ShellCompDirectiveNoFileComp
-	})
+	registerStaticFlagCompletion(cmd, "period", "monthly", "yearly")
 	cmd.Flags().StringVar(&currency, "currency", "USD", "currency to report")
 	return cmd
 }

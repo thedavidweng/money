@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
@@ -15,6 +17,7 @@ import (
 	"github.com/thedavidweng/money/internal/contracts"
 	"github.com/thedavidweng/money/internal/linking"
 	"github.com/thedavidweng/money/internal/providers"
+	"github.com/thedavidweng/money/internal/store"
 )
 
 func newProviderLinkCommand(ctx context.Context, state *runtimeState, providerName string, stdout io.Writer) *cobra.Command {
@@ -144,6 +147,84 @@ var openBrowser = func(url string) error {
 		return exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Run()
 	default:
 		return fmt.Errorf("browser opening is not implemented on %s", runtime.GOOS)
+	}
+}
+
+type browserPollLinkFlowOptions struct {
+	RedirectURI string
+	NoOpen      bool
+	URLLabel    string
+	NoURLError  string
+}
+
+func runBrowserPollLinkFlow(ctx context.Context, state *runtimeState, provider providers.Provider, opts browserPollLinkFlowOptions, stdout io.Writer) error {
+	activeStore, err := requireStore(state)
+	if err != nil {
+		return err
+	}
+	linkState, err := linking.NewLinkState()
+	if err != nil {
+		return err
+	}
+	session, err := provider.CreateLinkSession(ctx, &providers.LinkRequest{
+		RedirectURI: opts.RedirectURI,
+		State:       linkState,
+	})
+	if err != nil {
+		return err
+	}
+	if session.URL == "" {
+		return errors.New(opts.NoURLError)
+	}
+	_, _ = fmt.Fprintf(stdout, "%s: %s\n", opts.URLLabel, session.URL)
+	if !opts.NoOpen {
+		if err := promptOpenBrowser(state.stdin, stdout, session.URL); err != nil {
+			return err
+		}
+	}
+	pollCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	result, err := linking.CompleteProviderLink(pollCtx, activeStore, provider, &session, &providers.LinkCallback{State: session.State})
+	if err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(stdout, "Linked %s Provider Item %s.\n", result.Provider, result.ProviderItemID)
+	_, _ = fmt.Fprintln(stdout, "No sync was run. Run `money sync` after linking.")
+	return nil
+}
+
+func promptOpenBrowser(input io.Reader, output io.Writer, url string) error {
+	if input == nil {
+		return errors.New("stdin is required before opening a browser")
+	}
+	if output != nil {
+		_, _ = fmt.Fprintln(output, "Press Enter to open the browser.")
+	}
+	if _, err := bufio.NewReader(input).ReadString('\n'); err != nil {
+		return err
+	}
+	return openBrowser(url)
+}
+
+func linkedProviderItemForStore(linked *providers.LinkedItem) *store.LinkedProviderItem {
+	return &store.LinkedProviderItem{
+		Institution: store.LinkedInstitution{
+			ID:                    linked.Institution.ID,
+			Name:                  linked.Institution.Name,
+			Provider:              linked.Institution.Provider,
+			ProviderInstitutionID: linked.Institution.ProviderInstitutionID,
+		},
+		Item: store.LinkedItem{
+			ID:                     linked.ProviderItem.ID,
+			Provider:               linked.ProviderItem.Provider,
+			InstitutionID:          linked.ProviderItem.InstitutionID,
+			ProviderExternalItemID: linked.ProviderItem.ProviderExternalItemID,
+			EncryptedAccessToken:   linked.ProviderItem.EncryptedAccessToken,
+			Status:                 linked.ProviderItem.Status,
+			TransactionCursor:      linked.ProviderItem.TransactionCursor,
+			ExternalUserID:         linked.ProviderItem.ExternalUserID,
+			Products:               linked.ProviderItem.Products,
+		},
 	}
 }
 

@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"io"
 	"unicode/utf8"
 
@@ -17,6 +16,9 @@ type tableModel struct {
 }
 
 func cellDisplayWidth(cell string) int {
+	if plainASCII(cell) {
+		return len(cell)
+	}
 	width := 0
 	for i := 0; i < len(cell); {
 		c := cell[i]
@@ -43,24 +45,50 @@ func cellDisplayWidth(cell string) int {
 	return width
 }
 
-func appendPadded(buf *bytes.Buffer, content string, width int) {
-	buf.WriteString(content)
-	for i := cellDisplayWidth(content); i < width; i++ {
-		buf.WriteByte(' ')
+func plainASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 || s[i] == 0x1b {
+			return false
+		}
 	}
+	return true
 }
 
-func appendCentered(buf *bytes.Buffer, content string, width int) {
-	pad := width - cellDisplayWidth(content)
+const (
+	paddingSpaces = "        " + "        " + "        " + "        "
+	paddingDashes = "--------" + "--------" + "--------" + "--------"
+)
+
+func copyRepeated(dst []byte, padding string, count int) int {
+	if count <= 0 {
+		return 0
+	}
+	written := count
+	for count > 0 {
+		chunk := count
+		if chunk > len(padding) {
+			chunk = len(padding)
+		}
+		copy(dst, padding[:chunk])
+		dst = dst[chunk:]
+		count -= chunk
+	}
+	return written
+}
+
+func copyPadded(dst []byte, content string, width, contentWidth int) int {
+	written := copy(dst, content)
+	return written + copyRepeated(dst[written:], paddingSpaces, width-contentWidth)
+}
+
+func copyCentered(dst []byte, content string, width, contentWidth int) int {
+	pad := width - contentWidth
 	left := pad / 2
 	right := pad - left
-	for i := 0; i < left; i++ {
-		buf.WriteByte(' ')
-	}
-	buf.WriteString(content)
-	for i := 0; i < right; i++ {
-		buf.WriteByte(' ')
-	}
+	written := copyRepeated(dst, paddingSpaces, left)
+	written += copy(dst[written:], content)
+	written += copyRepeated(dst[written:], paddingSpaces, right)
+	return written
 }
 
 func renderTableModel(w io.Writer, model tableModel) {
@@ -68,51 +96,78 @@ func renderTableModel(w io.Writer, model tableModel) {
 	if cols == 0 {
 		return
 	}
-	widths := make([]int, cols)
-	for i, h := range model.headers {
-		widths[i] = cellDisplayWidth(h)
+
+	widthCache := make([]int, 2*cols+len(model.rows)*cols)
+	widths := widthCache[:cols]
+	headerWidths := widthCache[cols : 2*cols]
+	rowWidths := widthCache[2*cols:]
+	extraBytes := 0
+	for i, header := range model.headers {
+		width := cellDisplayWidth(header)
+		headerWidths[i] = width
+		widths[i] = width
+		extraBytes += len(header) - width
 	}
-	for _, row := range model.rows {
+	for rowIndex, row := range model.rows {
 		for i := 0; i < cols && i < len(row); i++ {
-			if cw := cellDisplayWidth(row[i]); cw > widths[i] {
-				widths[i] = cw
+			width := cellDisplayWidth(row[i])
+			rowWidths[rowIndex*cols+i] = width
+			extraBytes += len(row[i]) - width
+			if width > widths[i] {
+				widths[i] = width
 			}
 		}
 	}
-	var buf bytes.Buffer
-	buf.Grow((len(model.rows) + 2) * (cols*4 + 64))
-	for i, h := range model.headers {
-		if i > 0 {
-			buf.WriteByte('|')
-		}
-		buf.WriteByte(' ')
-		appendCentered(&buf, h, widths[i])
-		buf.WriteByte(' ')
+
+	widthSum := 0
+	for _, width := range widths {
+		widthSum += width
 	}
-	buf.WriteByte('\n')
+	lineBytes := widthSum + 3*cols
+	out := make([]byte, (len(model.rows)+2)*lineBytes+extraBytes)
+	pos := 0
+	for i, header := range model.headers {
+		if i > 0 {
+			out[pos] = '|'
+			pos++
+		}
+		out[pos] = ' '
+		pos++
+		pos += copyCentered(out[pos:], header, widths[i], headerWidths[i])
+		out[pos] = ' '
+		pos++
+	}
+	out[pos] = '\n'
+	pos++
 	for i := 0; i < cols; i++ {
 		if i > 0 {
-			buf.WriteByte('+')
+			out[pos] = '+'
+			pos++
 		}
-		for j := 0; j < widths[i]+2; j++ {
-			buf.WriteByte('-')
-		}
+		pos += copyRepeated(out[pos:], paddingDashes, widths[i]+2)
 	}
-	buf.WriteByte('\n')
-	for _, row := range model.rows {
+	out[pos] = '\n'
+	pos++
+	for rowIndex, row := range model.rows {
 		for i := 0; i < cols; i++ {
 			if i > 0 {
-				buf.WriteByte('|')
+				out[pos] = '|'
+				pos++
 			}
-			buf.WriteByte(' ')
+			out[pos] = ' '
+			pos++
 			cell := ""
+			cellWidth := 0
 			if i < len(row) {
 				cell = row[i]
+				cellWidth = rowWidths[rowIndex*cols+i]
 			}
-			appendPadded(&buf, cell, widths[i])
-			buf.WriteByte(' ')
+			pos += copyPadded(out[pos:], cell, widths[i], cellWidth)
+			out[pos] = ' '
+			pos++
 		}
-		buf.WriteByte('\n')
+		out[pos] = '\n'
+		pos++
 	}
-	_, _ = w.Write(buf.Bytes())
+	_, _ = w.Write(out[:pos])
 }

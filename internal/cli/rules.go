@@ -96,18 +96,12 @@ func newRulesCreateCommand(ctx context.Context, state *runtimeState, stdout io.W
 	}
 	cmd.Flags().StringVar(&name, "name", "", "rule name")
 	cmd.Flags().StringVar(&conditionField, "condition-field", "", "field to match: merchant_name or name")
-	_ = cmd.RegisterFlagCompletionFunc("condition-field", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		return []string{"merchant_name", "name"}, cobra.ShellCompDirectiveNoFileComp
-	})
+	registerStaticFlagCompletion(cmd, "condition-field", "merchant_name", "name")
 	cmd.Flags().StringVar(&conditionOp, "condition-op", "", "operator: contains or equals")
-	_ = cmd.RegisterFlagCompletionFunc("condition-op", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		return []string{"contains", "equals"}, cobra.ShellCompDirectiveNoFileComp
-	})
+	registerStaticFlagCompletion(cmd, "condition-op", "contains", "equals")
 	cmd.Flags().StringVar(&conditionValue, "condition-value", "", "value to match")
 	cmd.Flags().StringVar(&actionType, "action-type", "", "action: set_category or set_note")
-	_ = cmd.RegisterFlagCompletionFunc("action-type", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		return []string{"set_category", "set_note"}, cobra.ShellCompDirectiveNoFileComp
-	})
+	registerStaticFlagCompletion(cmd, "action-type", "set_category", "set_note")
 	cmd.Flags().StringVar(&actionValue, "action-value", "", "action value")
 	cmd.Flags().IntVar(&priority, "priority", 0, "rule priority (higher first)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "show write plan without saving")

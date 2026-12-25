@@ -243,9 +243,7 @@ func newConfigureCommand(state *runtimeState, stdout io.Writer) *cobra.Command {
 	cmd.Flags().String("user-id", "", "snaptrade user ID (optional for personal keys)")
 	cmd.Flags().String("user-secret", "", "snaptrade user secret (optional for personal keys)")
 	cmd.Flags().String("environment", "", "provider environment (e.g. sandbox)")
-	_ = cmd.RegisterFlagCompletionFunc("environment", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		return []string{"sandbox", "production"}, cobra.ShellCompDirectiveNoFileComp
-	})
+	registerStaticFlagCompletion(cmd, "environment", "sandbox", "production")
 	cmd.Flags().String("products", "", "comma-separated products")
 	cmd.Flags().String("country-codes", "", "comma-separated country codes")
 	cmd.Flags().String("redirect-uri", "", "redirect URI")

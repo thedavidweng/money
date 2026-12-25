@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -102,9 +101,7 @@ func newPlaidSandboxLinkCommand(ctx context.Context, state *runtimeState, stdout
 	}
 	cmd.Flags().StringVar(&institutionID, "institution-id", "ins_56", "Plaid Sandbox institution ID")
 	cmd.Flags().StringVar(&products, "products", "transactions", "comma-separated Plaid Sandbox products")
-	_ = cmd.RegisterFlagCompletionFunc("products", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		return []string{"transactions", "auth", "identity", "investments", "liabilities", "transfer"}, cobra.ShellCompDirectiveNoFileComp
-	})
+	registerStaticFlagCompletion(cmd, "products", "transactions", "auth", "identity", "investments", "liabilities", "transfer")
 	return cmd
 }
 
@@ -131,13 +128,9 @@ func newPlaidLoginCommand(_ context.Context, state *runtimeState, stdout, stderr
 	cmd.Flags().BoolVar(&noOpen, "no-open", false, "print the Dashboard OAuth URL without opening a browser")
 	cmd.Flags().StringVar(&team, "team", "", "team selector by ID, client ID, name, or 1-based index")
 	cmd.Flags().StringVar(&environment, "environment", "sandbox", "Plaid environment to write: sandbox or production")
-	_ = cmd.RegisterFlagCompletionFunc("environment", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		return []string{"sandbox", "production"}, cobra.ShellCompDirectiveNoFileComp
-	})
+	registerStaticFlagCompletion(cmd, "environment", "sandbox", "production")
 	cmd.Flags().StringVar(&products, "products", "", "comma-separated Plaid Link products to write to config")
-	_ = cmd.RegisterFlagCompletionFunc("products", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		return []string{"transactions", "auth", "identity", "investments", "liabilities", "transfer"}, cobra.ShellCompDirectiveNoFileComp
-	})
+	registerStaticFlagCompletion(cmd, "products", "transactions", "auth", "identity", "investments", "liabilities", "transfer")
 	cmd.Flags().StringVar(&countryCodes, "country-codes", "", "comma-separated Plaid country codes to write to config")
 	cmd.Flags().StringVar(&redirectURI, "redirect-uri", "", "Plaid Link redirect URI to write to config")
 	cmd.Flags().BoolVar(&force, "force", false, "overwrite existing PLAID_CLIENT_ID and PLAID_SECRET")
@@ -200,14 +193,7 @@ func runPlaidLoginLive(ctx context.Context, state *runtimeState, stdout, stderr 
 	}
 	_, _ = fmt.Fprintf(stderr, "Plaid Dashboard OAuth URL: %s\n", authURL)
 	if !opts.NoOpen && !state.json {
-		if state.stdin == nil {
-			return fmt.Errorf("stdin is required before opening a browser")
-		}
-		_, _ = fmt.Fprintln(stderr, "Press Enter to open the browser.")
-		if _, err := bufio.NewReader(state.stdin).ReadString('\n'); err != nil {
-			return err
-		}
-		if err := openBrowser(authURL); err != nil {
+		if err := promptOpenBrowser(state.stdin, stderr, authURL); err != nil {
 			return err
 		}
 	}

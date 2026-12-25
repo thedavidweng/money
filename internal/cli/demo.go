@@ -61,50 +61,6 @@ All data is stored in memory and discarded when the command exits.
 
 	cmd.AddGroup(&cobra.Group{ID: "data", Title: "Data"})
 
-	accountsCmd := newAccountsCommand(ctx, state, stdout)
-	accountsCmd.GroupID = "data"
-	cmd.AddCommand(accountsCmd)
-
-	transactionsCmd := newTransactionsCommand(ctx, state, stdout)
-	transactionsCmd.GroupID = "data"
-	cmd.AddCommand(transactionsCmd)
-
-	categoriesCmd := newCategoriesCommand(ctx, state, stdout)
-	categoriesCmd.GroupID = "data"
-	cmd.AddCommand(categoriesCmd)
-
-	tagsCmd := newTagsCommand(ctx, state, stdout)
-	tagsCmd.GroupID = "data"
-	cmd.AddCommand(tagsCmd)
-
-	recurringCmd := newRecurringCommand(ctx, state, stdout)
-	recurringCmd.GroupID = "data"
-	cmd.AddCommand(recurringCmd)
-
-	itemsCmd := newItemsCommand(ctx, state, stdout)
-	itemsCmd.GroupID = "data"
-	cmd.AddCommand(itemsCmd)
-
-	investmentsCmd := newInvestmentsCommand(ctx, state, stdout)
-	investmentsCmd.GroupID = "data"
-	cmd.AddCommand(investmentsCmd)
-
-	liabilitiesCmd := newLiabilitiesCommand(ctx, state, stdout)
-	liabilitiesCmd.GroupID = "data"
-	cmd.AddCommand(liabilitiesCmd)
-
-	budgetsCmd := newBudgetsCommand(ctx, state, stdout)
-	budgetsCmd.GroupID = "data"
-	cmd.AddCommand(budgetsCmd)
-
-	rulesCmd := newRulesCommand(ctx, state, stdout)
-	rulesCmd.GroupID = "data"
-	cmd.AddCommand(rulesCmd)
-
-	txAlias := newTransactionsCommand(ctx, state, stdout)
-	txAlias.Use = "tx"
-	txAlias.Aliases = nil
-	txAlias.GroupID = "data"
-	cmd.AddCommand(txAlias)
+	registerDataCommands(ctx, state, stdout, cmd, false)
 	return cmd
 }
