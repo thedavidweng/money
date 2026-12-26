@@ -14,6 +14,54 @@ import (
 	plaid "github.com/plaid/plaid-go/v49/legacy"
 )
 
+type pollTestItem struct {
+	id      string
+	enabled bool
+}
+
+func TestPollForNewItemSkipsExistingAndExcludedItems(t *testing.T) {
+	items := []pollTestItem{{id: "existing"}, {id: "disabled", enabled: false}, {id: "new", enabled: true}}
+	item, err := pollForNewItem(context.Background(), time.Millisecond, []string{"existing"}, func(ctx context.Context) ([]pollTestItem, error) {
+		return items, nil
+	}, func(item *pollTestItem) string {
+		return item.id
+	}, func(item *pollTestItem) bool {
+		return item.enabled
+	})
+	if err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+	if item.id != "new" {
+		t.Fatalf("item = %#v", item)
+	}
+}
+
+func TestPollForNewItemWaitsAndHonorsCancellation(t *testing.T) {
+	calls := 0
+	item, err := pollForNewItem(context.Background(), time.Millisecond, nil, func(ctx context.Context) ([]pollTestItem, error) {
+		calls++
+		if calls < 2 {
+			return nil, nil
+		}
+		return []pollTestItem{{id: "new", enabled: true}}, nil
+	}, func(item *pollTestItem) string {
+		return item.id
+	}, nil)
+	if err != nil || item.id != "new" {
+		t.Fatalf("item = %#v, err = %v", item, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := pollForNewItem(ctx, time.Hour, nil, func(ctx context.Context) ([]pollTestItem, error) {
+		return nil, nil
+	}, func(item *pollTestItem) string {
+		return item.id
+	}, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation error = %v", err)
+	}
+}
+
 func TestPlaidClientUsesOfficialSDKAndDirectEnvironment(t *testing.T) {
 	client, err := NewPlaidClient(PlaidClientConfig{
 		ClientID:    "client-id",

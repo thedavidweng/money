@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/thedavidweng/money/internal/config"
@@ -78,29 +79,17 @@ func (p snapTradeProvider) ExchangeLinkToken(ctx context.Context, session *LinkS
 	if err != nil {
 		return LinkedItem{}, err
 	}
-	seen := map[string]bool{}
-	for _, id := range session.ExistingProviderItemIDs {
-		seen[id] = true
+	auth, err := pollForNewItem(ctx, p.pollInterval, session.ExistingProviderItemIDs, func(ctx context.Context) ([]SnapTradeAuthorization, error) {
+		return client.ListAuthorizations(ctx)
+	}, func(auth *SnapTradeAuthorization) string {
+		return auth.ID
+	}, func(auth *SnapTradeAuthorization) bool {
+		return !auth.Disabled
+	})
+	if err != nil {
+		return LinkedItem{}, err
 	}
-	ticker := time.NewTicker(p.pollInterval)
-	defer ticker.Stop()
-	for {
-		auths, err := client.ListAuthorizations(ctx)
-		if err != nil {
-			return LinkedItem{}, err
-		}
-		for i := range auths {
-			auth := &auths[i]
-			if !auth.Disabled && !seen[auth.ID] {
-				return p.linkedItem(auth), nil
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return LinkedItem{}, ctx.Err()
-		case <-ticker.C:
-		}
-	}
+	return p.linkedItem(&auth), nil
 }
 
 // ListExistingItems returns all active brokerage authorizations currently connected
@@ -145,22 +134,15 @@ func (p snapTradeProvider) Sync(ctx context.Context, item *ProviderItem, sink Sy
 	}
 
 	startDate := snapTradeStartDate(item.TransactionCursor)
-	mappedByAccount, err := parallelMap(ctx, providerFanoutWorkers(len(accounts)), accounts, func(ctx context.Context, acct *SnapTradeAccount) ([]Transaction, error) {
-		txs, err := client.ListTransactions(ctx, acct.ID, startDate, "")
-		if err != nil {
-			return nil, err
-		}
-		return mapSnapTradeTransactions(item.ID, acct.ID, acct.Currency, txs), nil
-	})
+	transactionsByAccount, err := fetchSnapTradeTransactionsParallel(ctx, client, accounts, startDate, "")
 	if err != nil {
 		return SyncResult{}, err
 	}
-	for i := range mappedByAccount {
-		if err := upsertTransactions(ctx, sink, mappedByAccount[i]); err != nil {
-			return SyncResult{}, err
-		}
-		result.TransactionsAdded += len(mappedByAccount[i])
+	transactions := mapSnapTradeTransactionsByAccount(item.ID, accounts, transactionsByAccount)
+	if err := UpsertTransactions(ctx, sink, transactions); err != nil {
+		return SyncResult{}, err
 	}
+	result.TransactionsAdded += len(transactions)
 
 	if watermark := snapTradeTransactionWatermark(accounts); watermark != "" {
 		result.NextTransactionCursor = watermark
@@ -180,21 +162,129 @@ func (p snapTradeProvider) QueryTransactions(ctx context.Context, item *Provider
 		return nil, err
 	}
 	accounts := filterSnapTradeAccounts(allAccounts, item.ProviderExternalItemID)
-	mappedByAccount, err := parallelMap(ctx, providerFanoutWorkers(len(accounts)), accounts, func(ctx context.Context, acct *SnapTradeAccount) ([]Transaction, error) {
-		txs, err := client.ListTransactions(ctx, acct.ID, startDate, endDate)
-		if err != nil {
-			return nil, err
-		}
-		return mapSnapTradeTransactions(item.ID, acct.ID, acct.Currency, txs), nil
-	})
+	transactionsByAccount, err := fetchSnapTradeTransactionsParallel(ctx, client, accounts, startDate, endDate)
 	if err != nil {
 		return nil, err
 	}
-	out := []Transaction{}
-	for i := range mappedByAccount {
-		out = append(out, mappedByAccount[i]...)
+	return mapSnapTradeTransactionsByAccount(item.ID, accounts, transactionsByAccount), nil
+}
+
+func mapSnapTradeTransactionsByAccount(providerItemID string, accounts []SnapTradeAccount, transactionsByAccount [][]SnapTradeTransaction) []Transaction {
+	total := 0
+	for i := range transactionsByAccount {
+		total += len(transactionsByAccount[i])
 	}
-	return out, nil
+	transactions := make([]Transaction, 0, total)
+	for i := range accounts {
+		var accountTransactions []SnapTradeTransaction
+		if i < len(transactionsByAccount) {
+			accountTransactions = transactionsByAccount[i]
+		}
+		transactions = appendSnapTradeTransactions(transactions, providerItemID, accounts[i].ID, accounts[i].Currency, accountTransactions)
+	}
+	return transactions
+}
+
+func fetchSnapTradeTransactionsParallel(ctx context.Context, client snapTradeAPI, accounts []SnapTradeAccount, startDate, endDate string) ([][]SnapTradeTransaction, error) {
+	if len(accounts) == 0 {
+		return nil, nil
+	}
+	results := make([][]SnapTradeTransaction, len(accounts))
+	workers := providerFanoutWorkers(len(accounts))
+	if workers <= 1 {
+		for i := range accounts {
+			transactions, err := client.ListTransactions(ctx, accounts[i].ID, startDate, endDate)
+			if err != nil {
+				return nil, err
+			}
+			results[i] = transactions
+		}
+		return results, nil
+	}
+
+	fetchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// finished is needed only when the semaphore can prevent queued accounts from starting.
+	var finished []bool
+	var semaphore chan struct{}
+	if workers < len(accounts) {
+		finished = make([]bool, len(accounts))
+		semaphore = make(chan struct{}, workers)
+	}
+	state := &snapTradeFetchState{
+		ctx:       fetchCtx,
+		cancel:    cancel,
+		client:    client,
+		accounts:  accounts,
+		startDate: startDate,
+		endDate:   endDate,
+		results:   results,
+		finished:  finished,
+		semaphore: semaphore,
+	}
+	state.wg.Add(len(accounts))
+	for i := 1; i < len(accounts); i++ {
+		go fetchSnapTradeAccountTransactions(state, i)
+	}
+	fetchSnapTradeAccountTransactions(state, 0)
+	state.wg.Wait()
+	for i := range state.errs {
+		if state.errs[i] != nil {
+			return nil, state.errs[i]
+		}
+	}
+	for i := range finished {
+		if !finished[i] {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return nil, context.Canceled
+		}
+	}
+	return results, nil
+}
+
+type snapTradeFetchState struct {
+	ctx       context.Context
+	cancel    context.CancelFunc
+	client    snapTradeAPI
+	accounts  []SnapTradeAccount
+	startDate string
+	endDate   string
+	results   [][]SnapTradeTransaction
+	finished  []bool
+	errOnce   sync.Once
+	errs      []error
+	wg        sync.WaitGroup
+	semaphore chan struct{}
+}
+
+func fetchSnapTradeAccountTransactions(state *snapTradeFetchState, index int) {
+	defer state.wg.Done()
+	ctx := state.ctx
+	if state.semaphore != nil {
+		select {
+		case state.semaphore <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+	}
+	transactions, err := state.client.ListTransactions(ctx, state.accounts[index].ID, state.startDate, state.endDate)
+	if state.semaphore != nil {
+		<-state.semaphore
+	}
+	if state.finished != nil {
+		state.finished[index] = true
+	}
+	if err != nil {
+		state.errOnce.Do(func() {
+			state.errs = make([]error, len(state.accounts))
+		})
+		state.errs[index] = err
+		state.cancel()
+		return
+	}
+	state.results[index] = transactions
 }
 
 func (p snapTradeProvider) QueryHoldings(ctx context.Context, item *ProviderItem) (InvestmentHoldings, error) {
@@ -409,17 +499,23 @@ func mapSnapTradeAccountType(kind string) string {
 }
 
 func mapSnapTradeTransactions(providerItemID, providerAccountID, defaultCurrency string, txs []SnapTradeTransaction) []Transaction {
-	mapped := make([]Transaction, 0, len(txs))
-	fallbackOccurrences := map[string]int{}
+	return appendSnapTradeTransactions(make([]Transaction, 0, len(txs)), providerItemID, providerAccountID, defaultCurrency, txs)
+}
+
+func appendSnapTradeTransactions(dst []Transaction, providerItemID, providerAccountID, defaultCurrency string, txs []SnapTradeTransaction) []Transaction {
+	var fallbackOccurrences map[string]int
 	for i := range txs {
 		tx := mapSnapTradeTransaction(providerItemID, providerAccountID, defaultCurrency, &txs[i])
 		if txs[i].ID == "" {
+			if fallbackOccurrences == nil {
+				fallbackOccurrences = map[string]int{}
+			}
 			fallbackOccurrences[tx.ProviderTransactionID]++
 			tx.ProviderTransactionID = fmt.Sprintf("%s:occurrence:%d", tx.ProviderTransactionID, fallbackOccurrences[tx.ProviderTransactionID])
 		}
-		mapped = append(mapped, tx)
+		dst = append(dst, tx)
 	}
-	return mapped
+	return dst
 }
 
 func mapSnapTradeTransaction(providerItemID, providerAccountID, defaultCurrency string, tx *SnapTradeTransaction) Transaction {

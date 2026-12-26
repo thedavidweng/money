@@ -167,6 +167,11 @@ func (p plaidProvider) ExchangeLinkToken(ctx context.Context, session *LinkSessi
 	}, nil
 }
 
+type plaidInvestmentFetch struct {
+	activity []Transaction
+	err      error
+}
+
 func (p plaidProvider) QueryTransactions(ctx context.Context, item *ProviderItem, startDate, endDate string) ([]Transaction, error) {
 	client, err := p.plaidClient()
 	if err != nil {
@@ -176,25 +181,44 @@ func (p plaidProvider) QueryTransactions(ctx context.Context, item *ProviderItem
 	if accessToken == "" {
 		return nil, fmt.Errorf("plaid access token is required")
 	}
-	var transactions []Transaction
 	investments := slices.Contains(item.Products, "investments")
-	if !investments || slices.Contains(item.Products, "transactions") {
-		plaidTxs, err := client.GetTransactions(ctx, accessToken, startDate, endDate)
-		if err != nil {
-			return nil, err
+	queryBank := !investments || slices.Contains(item.Products, "transactions")
+	if !queryBank || !investments {
+		var transactions []Transaction
+		if queryBank {
+			plaidTxs, err := client.GetTransactions(ctx, accessToken, startDate, endDate)
+			if err != nil {
+				return nil, err
+			}
+			transactions = make([]Transaction, 0, len(plaidTxs))
+			for i := range plaidTxs {
+				transactions = append(transactions, mapPlaidSDKTransaction(item.ID, &plaidTxs[i]))
+			}
+			return transactions, nil
 		}
-		for i := range plaidTxs {
-			transactions = append(transactions, mapPlaidSDKTransaction(item.ID, &plaidTxs[i]))
-		}
+		return queryPlaidInvestmentTransactions(ctx, client, item, startDate, endDate)
 	}
-	if investments {
-		activity, err := queryPlaidInvestmentTransactions(ctx, client, item, startDate, endDate)
-		if err != nil {
-			return nil, err
-		}
-		transactions = append(transactions, activity...)
+
+	investmentResults := make(chan plaidInvestmentFetch, 1)
+	fetchCtx, cancelFetch := context.WithCancel(ctx)
+	defer cancelFetch()
+	go func() {
+		activity, err := queryPlaidInvestmentTransactions(fetchCtx, client, item, startDate, endDate)
+		investmentResults <- plaidInvestmentFetch{activity: activity, err: err}
+	}()
+	plaidTxs, bankErr := client.GetTransactions(ctx, accessToken, startDate, endDate)
+	if bankErr != nil {
+		return nil, bankErr
 	}
-	return transactions, nil
+	fetched := <-investmentResults
+	if fetched.err != nil {
+		return nil, fetched.err
+	}
+	transactions := make([]Transaction, 0, len(plaidTxs)+len(fetched.activity))
+	for i := range plaidTxs {
+		transactions = append(transactions, mapPlaidSDKTransaction(item.ID, &plaidTxs[i]))
+	}
+	return append(transactions, fetched.activity...), nil
 }
 
 func queryPlaidInvestmentTransactions(ctx context.Context, client plaidClient, item *ProviderItem, startDate, endDate string) ([]Transaction, error) {
@@ -277,18 +301,43 @@ func (p plaidProvider) Sync(ctx context.Context, item *ProviderItem, sink SyncSi
 		}
 		result.AccountsSeen++
 	}
-	if len(item.Products) == 0 || slices.Contains(item.Products, "transactions") {
+	syncBank := len(item.Products) == 0 || slices.Contains(item.Products, "transactions")
+	syncInvestments := slices.Contains(item.Products, "investments")
+	var investmentResults <-chan plaidInvestmentFetch
+	cancelInvestment := context.CancelFunc(func() {})
+	if syncBank && syncInvestments {
+		fetchCtx, cancel := context.WithCancel(ctx)
+		cancelInvestment = cancel
+		results := make(chan plaidInvestmentFetch, 1)
+		investmentResults = results
+		now := time.Now()
+		startDate := now.AddDate(-2, 0, 0).Format(time.DateOnly)
+		endDate := now.Format(time.DateOnly)
+		go func() {
+			activity, err := queryPlaidInvestmentTransactions(fetchCtx, client, item, startDate, endDate)
+			results <- plaidInvestmentFetch{activity: activity, err: err}
+		}()
+	}
+	defer cancelInvestment()
+	if syncBank {
 		if err := syncPlaidBankTransactions(ctx, client, item, sink, &result); err != nil {
 			return SyncResult{}, err
 		}
 	}
-	if slices.Contains(item.Products, "investments") {
-		now := time.Now()
-		activity, err := queryPlaidInvestmentTransactions(ctx, client, item, now.AddDate(-2, 0, 0).Format(time.DateOnly), now.Format(time.DateOnly))
+	if syncInvestments {
+		var activity []Transaction
+		var err error
+		if investmentResults != nil {
+			fetched := <-investmentResults
+			activity, err = fetched.activity, fetched.err
+		} else {
+			now := time.Now()
+			activity, err = queryPlaidInvestmentTransactions(ctx, client, item, now.AddDate(-2, 0, 0).Format(time.DateOnly), now.Format(time.DateOnly))
+		}
 		if err != nil {
 			return SyncResult{}, err
 		}
-		if err := upsertTransactions(ctx, sink, activity); err != nil {
+		if err := UpsertTransactions(ctx, sink, activity); err != nil {
 			return SyncResult{}, fmt.Errorf("upsert plaid investment transactions: %w", err)
 		}
 		result.TransactionsAdded += len(activity)
@@ -305,23 +354,13 @@ func syncPlaidBankTransactions(ctx context.Context, client plaidClient, item *Pr
 			return err
 		}
 		added := page.GetAdded()
-		addedTransactions := make([]Transaction, 0, len(added))
-		for i := range added {
-			addedTransactions = append(addedTransactions, mapPlaidSDKTransaction(item.ID, &added[i]))
-		}
 		modified := page.GetModified()
-		modifiedTransactions := make([]Transaction, 0, len(modified))
-		for i := range modified {
-			modifiedTransactions = append(modifiedTransactions, mapPlaidSDKTransaction(item.ID, &modified[i]))
-		}
-		transactions := make([]Transaction, 0, len(addedTransactions)+len(modifiedTransactions))
-		transactions = append(transactions, addedTransactions...)
-		transactions = append(transactions, modifiedTransactions...)
-		if err := upsertTransactions(ctx, sink, transactions); err != nil {
+		transactions := mapPlaidSyncPageTransactions(item.ID, added, modified)
+		if err := UpsertTransactions(ctx, sink, transactions); err != nil {
 			return err
 		}
-		result.TransactionsAdded += len(addedTransactions)
-		result.TransactionsModified += len(modifiedTransactions)
+		result.TransactionsAdded += len(added)
+		result.TransactionsModified += len(modified)
 		for _, removed := range page.GetRemoved() {
 			if err := sink.MarkTransactionRemoved(ctx, item.ID, removed.GetTransactionId()); err != nil {
 				return err
@@ -334,6 +373,17 @@ func syncPlaidBankTransactions(ctx context.Context, client plaidClient, item *Pr
 			return nil
 		}
 	}
+}
+
+func mapPlaidSyncPageTransactions(providerItemID string, added, modified []plaid.Transaction) []Transaction {
+	transactions := make([]Transaction, 0, len(added)+len(modified))
+	for i := range added {
+		transactions = append(transactions, mapPlaidSDKTransaction(providerItemID, &added[i]))
+	}
+	for i := range modified {
+		transactions = append(transactions, mapPlaidSDKTransaction(providerItemID, &modified[i]))
+	}
+	return transactions
 }
 
 func (p plaidProvider) plaidClient() (plaidClient, error) {

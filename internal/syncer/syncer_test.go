@@ -3,6 +3,7 @@ package syncer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -434,4 +435,115 @@ func (p *reverseLatencyProvider) Sync(ctx context.Context, item *providers.Provi
 	last := item.ID[len(item.ID)-1] - 'a'
 	time.Sleep(time.Duration(7-last) * 5 * time.Millisecond)
 	return p.result, nil
+}
+
+func TestSyncParallelBoundsWorkersBeyondEightItems(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.OpenEncrypted(ctx, t.TempDir()+"/money.db", []byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	for i := 0; i < 12; i++ {
+		id := fmt.Sprintf("pi_parallel_%02d", i)
+		if err := db.StoreLinkedProviderItem(ctx, &store.LinkedProviderItem{
+			Institution: store.LinkedInstitution{ID: "inst_parallel", Name: "Bank", Provider: "plaid", ProviderInstitutionID: "ins_parallel"},
+			Item:        store.LinkedItem{ID: id, Provider: "plaid", InstitutionID: "inst_parallel", ProviderExternalItemID: "ext_" + id, EncryptedAccessToken: []byte("token"), Status: "active"},
+		}); err != nil {
+			t.Fatalf("store linked item: %v", err)
+		}
+	}
+	provider := &concurrencyTrackingSyncProvider{}
+
+	result, err := Sync(ctx, db, fakeRegistry{provider: provider}, Options{Provider: "plaid"})
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if len(result.Items) != 12 {
+		t.Fatalf("items = %#v", result.Items)
+	}
+	for i := range result.Items {
+		want := fmt.Sprintf("pi_parallel_%02d", i)
+		if result.Items[i].ProviderItemID != want {
+			t.Fatalf("item %d = %q, want %q", i, result.Items[i].ProviderItemID, want)
+		}
+	}
+	if provider.maxActive == 0 || provider.maxActive > maxParallelItems {
+		t.Fatalf("max active = %d, want 1..%d", provider.maxActive, maxParallelItems)
+	}
+}
+
+type concurrencyTrackingSyncProvider struct {
+	fakeSyncProvider
+	mu        sync.Mutex
+	active    int
+	maxActive int
+}
+
+func (p *concurrencyTrackingSyncProvider) Name() string { return "plaid" }
+
+func (p *concurrencyTrackingSyncProvider) Sync(ctx context.Context, item *providers.ProviderItem, sink providers.SyncSink) (providers.SyncResult, error) {
+	p.mu.Lock()
+	p.active++
+	if p.active > p.maxActive {
+		p.maxActive = p.active
+	}
+	p.mu.Unlock()
+	time.Sleep(2 * time.Millisecond)
+	p.mu.Lock()
+	p.active--
+	p.mu.Unlock()
+	return providers.SyncResult{Provider: "plaid", ProviderItemID: item.ID}, nil
+}
+
+func TestSyncParallelWritesSecuritiesInInputOrder(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.OpenEncrypted(ctx, t.TempDir()+"/money.db", []byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	for i := 0; i < 3; i++ {
+		id := "pi_sec_" + string(rune('a'+i))
+		if err := db.StoreLinkedProviderItem(ctx, &store.LinkedProviderItem{
+			Institution: store.LinkedInstitution{ID: "inst_sec", Name: "Brokerage", Provider: "plaid", ProviderInstitutionID: "ins_sec"},
+			Item:        store.LinkedItem{ID: id, Provider: "plaid", InstitutionID: "inst_sec", ProviderExternalItemID: "ext_" + id, EncryptedAccessToken: []byte("token"), Status: "active", Products: []string{"investments"}},
+		}); err != nil {
+			t.Fatalf("store linked item: %v", err)
+		}
+	}
+	provider := &securityOrderProvider{}
+
+	if _, err := Sync(ctx, db, fakeRegistry{provider: provider}, Options{Provider: "plaid"}); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	securities, err := db.ListSecurities(ctx)
+	if err != nil {
+		t.Fatalf("list securities: %v", err)
+	}
+	if len(securities) != 1 || securities[0].ClosePrice != 3 {
+		t.Fatalf("securities = %#v, want final close price from last input item", securities)
+	}
+}
+
+type securityOrderProvider struct {
+	fakeSyncProvider
+}
+
+func (p *securityOrderProvider) Name() string { return "plaid" }
+
+func (p *securityOrderProvider) Sync(ctx context.Context, item *providers.ProviderItem, sink providers.SyncSink) (providers.SyncResult, error) {
+	index := int(item.ID[len(item.ID)-1] - 'a')
+	time.Sleep(time.Duration(3-index) * 3 * time.Millisecond)
+	return providers.SyncResult{Provider: "plaid", ProviderItemID: item.ID}, nil
+}
+
+func (p *securityOrderProvider) QueryHoldings(ctx context.Context, item *providers.ProviderItem) (providers.InvestmentHoldings, error) {
+	index := int(item.ID[len(item.ID)-1] - 'a')
+	return providers.InvestmentHoldings{Securities: []providers.InvestmentSecurity{{
+		SecurityID: "sec_shared",
+		Name:       "Shared Security",
+		ClosePrice: float64(index + 1),
+		Currency:   "USD",
+	}}}, nil
 }

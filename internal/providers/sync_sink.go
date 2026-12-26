@@ -6,7 +6,8 @@ type batchTransactionSink interface {
 	UpsertTransactions(context.Context, []Transaction) error
 }
 
-func upsertTransactions(ctx context.Context, sink SyncSink, transactions []Transaction) error {
+// UpsertTransactions writes transactions through a batch-capable sink when available.
+func UpsertTransactions(ctx context.Context, sink SyncSink, transactions []Transaction) error {
 	if len(transactions) == 0 {
 		return nil
 	}

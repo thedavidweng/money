@@ -3,7 +3,6 @@ package providers
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -17,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const defaultSnapTradeBaseURL = "https://api.snaptrade.com"
@@ -33,14 +33,17 @@ type SnapTradeClientConfig struct {
 }
 
 type SnapTradeClient struct {
-	clientID    string
-	consumerKey string
-	userID      string
-	userSecret  string
-	baseURL     string
-	httpClient  *http.Client
-	now         func() time.Time
-	sleep       func(context.Context, time.Duration) error
+	clientID          string
+	consumerKey       string
+	userID            string
+	userSecret        string
+	escapedClientID   string
+	escapedUserID     string
+	escapedUserSecret string
+	baseURL           string
+	httpClient        *http.Client
+	now               func() time.Time
+	sleep             func(context.Context, time.Duration) error
 }
 
 func NewSnapTradeClient(cfg *SnapTradeClientConfig) (*SnapTradeClient, error) {
@@ -63,15 +66,21 @@ func NewSnapTradeClient(cfg *SnapTradeClientConfig) (*SnapTradeClient, error) {
 	if sleep == nil {
 		sleep = sleepWithContext
 	}
+	clientID := strings.TrimSpace(cfg.ClientID)
+	userID := strings.TrimSpace(cfg.UserID)
+	userSecret := strings.TrimSpace(cfg.UserSecret)
 	return &SnapTradeClient{
-		clientID:    strings.TrimSpace(cfg.ClientID),
-		consumerKey: strings.TrimSpace(cfg.ConsumerKey),
-		userID:      strings.TrimSpace(cfg.UserID),
-		userSecret:  strings.TrimSpace(cfg.UserSecret),
-		baseURL:     baseURL,
-		httpClient:  httpClient,
-		now:         now,
-		sleep:       sleep,
+		clientID:          clientID,
+		consumerKey:       strings.TrimSpace(cfg.ConsumerKey),
+		userID:            userID,
+		userSecret:        userSecret,
+		escapedClientID:   url.QueryEscape(clientID),
+		escapedUserID:     url.QueryEscape(userID),
+		escapedUserSecret: url.QueryEscape(userSecret),
+		baseURL:           baseURL,
+		httpClient:        httpClient,
+		now:               now,
+		sleep:             sleep,
 	}, nil
 }
 
@@ -429,40 +438,57 @@ func (c *SnapTradeClient) ListPositions(ctx context.Context, accountID string) (
 func (c *SnapTradeClient) doJSON(ctx context.Context, method, path string, extraQuery [][2]string, body, out any) error {
 	const maxAttempts = 4
 	var bodyBytes []byte
-	var canonicalContent any
 	if body != nil {
-		raw, err := json.Marshal(body)
-		if err != nil {
-			return err
-		}
-		// Re-unmarshal into generic value so encoding/json sorts all object keys alphabetically.
-		if err := json.Unmarshal(raw, &canonicalContent); err != nil {
-			return err
-		}
-		bodyBytes, err = marshalCanonicalJSON(canonicalContent)
+		var err error
+		bodyBytes, err = marshalCanonicalJSON(body)
 		if err != nil {
 			return err
 		}
 	}
 
+	escapedClientID := c.escapedClientID
+	if escapedClientID == "" {
+		escapedClientID = url.QueryEscape(c.clientID)
+	}
+	escapedUserID := c.escapedUserID
+	if escapedUserID == "" {
+		escapedUserID = url.QueryEscape(c.userID)
+	}
+	escapedUserSecret := c.escapedUserSecret
+	if escapedUserSecret == "" {
+		escapedUserSecret = url.QueryEscape(c.userSecret)
+	}
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		queryParts := make([]string, 0, len(extraQuery)+4)
-		queryParts = append(queryParts,
-			"clientId="+url.QueryEscape(c.clientID),
-			"timestamp="+strconv.FormatInt(c.now().Unix(), 10),
-		)
-		if c.userID != "" && c.userSecret != "" {
-			queryParts = append(queryParts,
-				"userId="+url.QueryEscape(c.userID),
-				"userSecret="+url.QueryEscape(c.userSecret),
-			)
+		timestamp := strconv.FormatInt(c.now().Unix(), 10)
+		querySize := len("clientId=&timestamp=") + len(escapedClientID) + len(timestamp) + len(extraQuery)*8
+		includeUser := c.userID != "" && c.userSecret != ""
+		if includeUser {
+			querySize += len("&userId=&userSecret=") + len(escapedUserID) + len(escapedUserSecret)
 		}
 		for _, kv := range extraQuery {
-			queryParts = append(queryParts, url.QueryEscape(kv[0])+"="+url.QueryEscape(kv[1]))
+			querySize += len(kv[0]) + len(kv[1])
 		}
-		rawQuery := strings.Join(queryParts, "&")
+		var query strings.Builder
+		query.Grow(querySize)
+		query.WriteString("clientId=")
+		query.WriteString(escapedClientID)
+		query.WriteString("&timestamp=")
+		query.WriteString(timestamp)
+		if includeUser {
+			query.WriteString("&userId=")
+			query.WriteString(escapedUserID)
+			query.WriteString("&userSecret=")
+			query.WriteString(escapedUserSecret)
+		}
+		for _, kv := range extraQuery {
+			query.WriteByte('&')
+			query.WriteString(url.QueryEscape(kv[0]))
+			query.WriteByte('=')
+			query.WriteString(url.QueryEscape(kv[1]))
+		}
+		rawQuery := query.String()
 
-		signature, err := signSnapTradeRequest(c.consumerKey, canonicalContent, path, rawQuery)
+		signature, err := signSnapTradeRequest(c.consumerKey, body, path, rawQuery)
 		if err != nil {
 			return err
 		}
@@ -484,19 +510,21 @@ func (c *SnapTradeClient) doJSON(ctx context.Context, method, path string, extra
 		if err != nil {
 			return redactedSnapTradeNetworkError{message: redactSnapTradeSecrets(err.Error(), c.userSecret, c.consumerKey), err: err}
 		}
-		payload, readErr := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if readErr != nil {
-			return readErr
-		}
-		if resp.StatusCode == http.StatusTooManyRequests && attempt < maxAttempts {
-			wait := snapTradeRetryAfter(resp.Header.Get("Retry-After"), payload)
-			if err := c.sleep(ctx, wait); err != nil {
-				return err
+		retry := resp.StatusCode == http.StatusTooManyRequests && attempt < maxAttempts
+		failed := resp.StatusCode < 200 || resp.StatusCode >= 300
+		if retry || failed {
+			payload, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr != nil {
+				return readErr
 			}
-			continue
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			if retry {
+				wait := snapTradeRetryAfter(resp.Header.Get("Retry-After"), payload)
+				if err := c.sleep(ctx, wait); err != nil {
+					return err
+				}
+				continue
+			}
 			return ProviderAPIError{
 				Provider:   "snaptrade",
 				StatusCode: resp.StatusCode,
@@ -504,10 +532,18 @@ func (c *SnapTradeClient) doJSON(ctx context.Context, method, path string, extra
 				Message:    redactSnapTradeSecrets(strings.TrimSpace(string(payload)), c.userSecret, c.consumerKey, req.Header.Get("Signature")),
 			}
 		}
-		if out != nil && len(payload) > 0 {
-			if err := json.Unmarshal(payload, out); err != nil {
-				return fmt.Errorf("decode snaptrade response for %s: %w", path, err)
+		if out == nil {
+			_, copyErr := io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if copyErr != nil {
+				return copyErr
 			}
+			return nil
+		}
+		decodeErr := json.NewDecoder(resp.Body).Decode(out)
+		_ = resp.Body.Close()
+		if decodeErr != nil && decodeErr != io.EOF {
+			return fmt.Errorf("decode snaptrade response for %s: %w", path, decodeErr)
 		}
 		return nil
 	}
@@ -567,28 +603,180 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
+type snapTradeSignaturePayload struct {
+	Content any    `json:"content"`
+	Path    string `json:"path"`
+	Query   string `json:"query"`
+}
+
 // signSnapTradeRequest signs {"content":...,"path":...,"query":...} using HMAC-SHA256
 // per https://docs.snaptrade.com/docs/request-signatures.
 func signSnapTradeRequest(consumerKey string, content any, path, query string) (string, error) {
-	sigPayload := map[string]any{
-		"content": content,
-		"path":    path,
-		"query":   query,
-	}
-	canonical, err := marshalCanonicalJSON(sigPayload)
+	canonical, err := marshalCanonicalJSON(snapTradeSignaturePayload{Content: content, Path: path, Query: query})
 	if err != nil {
 		return "", err
 	}
-	mac := hmac.New(sha256.New, []byte(consumerKey))
-	_, _ = mac.Write(canonical)
-	return base64.StdEncoding.EncodeToString(mac.Sum(nil)), nil
+	signature := hmacSHA256Sum([]byte(consumerKey), canonical)
+	return base64.StdEncoding.EncodeToString(signature[:]), nil
+}
+
+func hmacSHA256Sum(key, message []byte) [sha256.Size]byte {
+	var keyBlock [sha256.BlockSize]byte
+	if len(key) > sha256.BlockSize {
+		keyDigest := sha256.Sum256(key)
+		copy(keyBlock[:], keyDigest[:])
+	} else {
+		copy(keyBlock[:], key)
+	}
+	inner := make([]byte, sha256.BlockSize+len(message))
+	for i := range keyBlock {
+		inner[i] = keyBlock[i] ^ 0x36
+	}
+	copy(inner[sha256.BlockSize:], message)
+	innerDigest := sha256.Sum256(inner)
+	var outer [sha256.BlockSize + sha256.Size]byte
+	for i := range keyBlock {
+		outer[i] = keyBlock[i] ^ 0x5c
+	}
+	copy(outer[sha256.BlockSize:], innerDigest[:])
+	return sha256.Sum256(outer[:])
 }
 
 func marshalCanonicalJSON(v any) ([]byte, error) {
+	return appendCanonicalJSONValue(make([]byte, 0, 256), v)
+}
+
+func appendCanonicalJSONValue(dst []byte, value any) ([]byte, error) {
+	switch typed := value.(type) {
+	case nil:
+		return append(dst, "null"...), nil
+	case snapTradeSignaturePayload:
+		dst = append(dst, `{"content":`...)
+		var err error
+		dst, err = appendCanonicalJSONValue(dst, typed.Content)
+		if err != nil {
+			return nil, err
+		}
+		dst = append(dst, `,"path":`...)
+		dst = appendCanonicalJSONString(dst, typed.Path)
+		dst = append(dst, `,"query":`...)
+		dst = appendCanonicalJSONString(dst, typed.Query)
+		return append(dst, '}'), nil
+	case SnapTradeLoginRequest:
+		return appendCanonicalSnapTradeLogin(dst, typed), nil
+	case *SnapTradeLoginRequest:
+		if typed == nil {
+			return append(dst, "null"...), nil
+		}
+		return appendCanonicalSnapTradeLogin(dst, *typed), nil
+	case string:
+		return appendCanonicalJSONString(dst, typed), nil
+	default:
+		encoded, err := marshalCanonicalJSONReflect(value)
+		if err != nil {
+			return nil, err
+		}
+		return append(dst, encoded...), nil
+	}
+}
+
+func appendCanonicalSnapTradeLogin(dst []byte, request SnapTradeLoginRequest) []byte {
+	dst = append(dst, '{')
+	first := true
+	if request.Broker != "" {
+		dst = appendCanonicalJSONStringField(dst, &first, "broker", request.Broker)
+	}
+	if request.ConnectionType != "" {
+		dst = appendCanonicalJSONStringField(dst, &first, "connectionType", request.ConnectionType)
+	}
+	if request.CustomRedirect != "" {
+		dst = appendCanonicalJSONStringField(dst, &first, "customRedirect", request.CustomRedirect)
+	}
+	return append(dst, '}')
+}
+
+func appendCanonicalJSONStringField(dst []byte, first *bool, name, value string) []byte {
+	if !*first {
+		dst = append(dst, ',')
+	}
+	*first = false
+	dst = append(dst, '"')
+	dst = append(dst, name...)
+	dst = append(dst, '"', ':')
+	return appendCanonicalJSONString(dst, value)
+}
+
+func appendCanonicalJSONString(dst []byte, value string) []byte {
+	const hex = "0123456789abcdef"
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(value); {
+		c := value[i]
+		if c < utf8.RuneSelf {
+			if c >= 0x20 && c != '"' && c != '\\' {
+				i++
+				continue
+			}
+			dst = append(dst, value[start:i]...)
+			switch c {
+			case '"', '\\':
+				dst = append(dst, '\\', c)
+			case '\b':
+				dst = append(dst, `\b`...)
+			case '\f':
+				dst = append(dst, `\f`...)
+			case '\n':
+				dst = append(dst, `\n`...)
+			case '\r':
+				dst = append(dst, `\r`...)
+			case '\t':
+				dst = append(dst, `\t`...)
+			default:
+				dst = append(dst, `\u00`...)
+				dst = append(dst, hex[c>>4], hex[c&0x0f])
+			}
+			i++
+			start = i
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(value[i:])
+		if r == utf8.RuneError && size == 1 {
+			dst = append(dst, value[start:i]...)
+			dst = append(dst, "\uFFFD"...)
+			i++
+			start = i
+			continue
+		}
+		if r == '\u2028' || r == '\u2029' {
+			dst = append(dst, value[start:i]...)
+			if r == '\u2028' {
+				dst = append(dst, `\u2028`...)
+			} else {
+				dst = append(dst, `\u2029`...)
+			}
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	dst = append(dst, value[start:]...)
+	return append(dst, '"')
+}
+
+func marshalCanonicalJSONReflect(v any) ([]byte, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	var canonical any
+	if err := json.Unmarshal(raw, &canonical); err != nil {
+		return nil, err
+	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
+	if err := enc.Encode(canonical); err != nil {
 		return nil, err
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
