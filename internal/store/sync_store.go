@@ -414,8 +414,13 @@ func (s *SQLiteStore) changedProviderTransactions(ctx context.Context, transacti
 					break
 				}
 			}
-			if err := itemScanStmt.Err(); err != nil {
-				return err
+			stepErr := itemScanStmt.Err()
+			resetErr := itemScanStmt.Reset()
+			if stepErr != nil {
+				return stepErr
+			}
+			if resetErr != nil {
+				return resetErr
 			}
 			if aborted {
 				if err := scanPointLookup(indexesByItem[itemID]); err != nil {

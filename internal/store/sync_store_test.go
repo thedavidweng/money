@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -535,5 +536,58 @@ func TestChangedProviderTransactionsSparseFallback(t *testing.T) {
 	}
 	if len(pending) != 1 || pending[0].ProviderTransactionID != modified.ProviderTransactionID {
 		t.Fatalf("modified sparse transaction pending = %#v", pending)
+	}
+}
+
+func TestChangedProviderTransactionsResetsItemScan(t *testing.T) {
+	ctx := context.Background()
+	key := []byte("0123456789abcdef0123456789abcdef")
+	path := filepath.Join(t.TempDir(), "money.db")
+	db, err := OpenEncrypted(ctx, path, key)
+	if err != nil {
+		t.Fatalf("open encrypted store: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if err := db.StoreLinkedProviderItem(ctx, &LinkedProviderItem{
+		Institution: LinkedInstitution{ID: "inst_wal", Name: "WAL Bank", Provider: "plaid", ProviderInstitutionID: "ins_wal"},
+		Item: LinkedItem{
+			ID: "pi_wal", Provider: "plaid", InstitutionID: "inst_wal",
+			ProviderExternalItemID: "item_wal", EncryptedAccessToken: []byte("token"),
+			Status: "active", Products: []string{"transactions"},
+		},
+	}); err != nil {
+		t.Fatalf("store linked item: %v", err)
+	}
+	account := &core.FinancialAccount{
+		ProviderItemID: "pi_wal", ProviderAccountID: "acc_wal",
+		Name: "WAL Checking", Type: "depository", Subtype: "checking",
+		CurrentBalanceMinorUnits: 50000, Currency: "USD",
+	}
+	if err := db.UpsertAccount(ctx, account); err != nil {
+		t.Fatalf("upsert account: %v", err)
+	}
+	transaction := core.ProviderTransaction{
+		ProviderItemID: "pi_wal", ProviderTransactionID: "tx_wal", ProviderAccountID: "acc_wal",
+		Date: "2026-06-01", AmountMinorUnits: -100, Name: "WAL transaction", Currency: "USD",
+	}
+	transactions := []core.ProviderTransaction{transaction}
+	if err := db.UpsertTransactions(ctx, transactions); err != nil {
+		t.Fatalf("seed transaction: %v", err)
+	}
+	if err := db.UpsertTransactions(ctx, transactions); err != nil {
+		t.Fatalf("rescan unchanged transaction: %v", err)
+	}
+
+	other, err := OpenEncrypted(ctx, path, key)
+	if err != nil {
+		t.Fatalf("open second encrypted store: %v", err)
+	}
+	defer func() { _ = other.Close() }()
+	if _, err := other.db.ExecContext(ctx, `UPDATE accounts SET official_name = 'Changed' WHERE provider_item_id = 'pi_wal' AND provider_account_id = 'acc_wal'`); err != nil {
+		t.Fatalf("write other store: %v", err)
+	}
+	if err := db.UpsertAccount(ctx, account); err != nil {
+		t.Fatalf("write after external commit: %v", err)
 	}
 }
