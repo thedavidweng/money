@@ -65,7 +65,7 @@ func (s *SQLiteStore) ListTransactions(ctx context.Context, query *TransactionLi
 		limit = 50
 	}
 	args = append(args, limit, query.Offset)
-	return s.queryTransactions(ctx, strings.Join(clauses, " AND "), args)
+	return s.queryTransactions(ctx, strings.Join(clauses, " AND "), args, transactionListCapacity(limit))
 }
 
 func (s *SQLiteStore) SearchTransactions(ctx context.Context, query string, limit int) ([]core.Transaction, error) {
@@ -73,10 +73,17 @@ func (s *SQLiteStore) SearchTransactions(ctx context.Context, query string, limi
 		limit = 50
 	}
 	needle := "%" + query + "%"
-	return s.queryTransactions(ctx, "t.removed = 0 AND (t.name LIKE ? OR t.merchant_name LIKE ? OR t.note LIKE ?)", []any{needle, needle, needle, limit, 0})
+	return s.queryTransactions(ctx, "t.removed = 0 AND (t.name LIKE ? OR t.merchant_name LIKE ? OR t.note LIKE ?)", []any{needle, needle, needle, limit, 0}, transactionListCapacity(limit))
 }
 
-func (s *SQLiteStore) queryTransactions(ctx context.Context, where string, args []any) ([]core.Transaction, error) {
+func transactionListCapacity(limit int) int {
+	if limit < 0 {
+		return 0
+	}
+	return min(limit, 50)
+}
+
+func (s *SQLiteStore) queryTransactions(ctx context.Context, where string, args []any, capacity int) ([]core.Transaction, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT
   t.id, t.account_id, t.date, t.authorized_date, t.datetime, t.authorized_datetime,
@@ -98,7 +105,7 @@ LIMIT ? OFFSET ?`, args...)
 	}
 	defer func() { _ = rows.Close() }()
 
-	transactions := []core.Transaction{}
+	transactions := make([]core.Transaction, 0, capacity)
 	for rows.Next() {
 		tx, err := scanTransactionRow(rows)
 		if err != nil {
@@ -121,18 +128,16 @@ func (s *SQLiteStore) hydrateTransactionTags(ctx context.Context, transactions [
 	}
 
 	ids := make([]any, len(transactions))
-	placeholders := make([]string, len(transactions))
 	for i := range transactions {
 		ids[i] = transactions[i].ID
-		placeholders[i] = "?"
 	}
 
-	query := fmt.Sprintf(`
+	query := `
 SELECT tt.transaction_id, t.id, t.name, t.updated_at
 FROM tags t
 JOIN transaction_tags tt ON tt.tag_id = t.id
-WHERE tt.transaction_id IN (%s)
-ORDER BY t.name ASC, t.id ASC`, strings.Join(placeholders, ","))
+WHERE tt.transaction_id IN (` + s.stmts.placeholderList(len(transactions)) + `)
+ORDER BY t.name ASC, t.id ASC`
 
 	rows, err := s.db.QueryContext(ctx, query, ids...)
 	if err != nil {
@@ -159,6 +164,10 @@ ORDER BY t.name ASC, t.id ASC`, strings.Join(placeholders, ","))
 			tags = []core.Tag{}
 		}
 		transactions[i].Tags = tags
+		if len(tags) == 0 {
+			transactions[i].TagIDs = []string{}
+			continue
+		}
 		transactions[i].TagIDs = make([]string, len(tags))
 		for j, tag := range tags {
 			transactions[i].TagIDs[j] = tag.ID

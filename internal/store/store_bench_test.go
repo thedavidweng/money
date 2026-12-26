@@ -99,6 +99,46 @@ func BenchmarkApplyRulesLarge(b *testing.B) {
 	}
 }
 
+func BenchmarkApplyRulesMultiRule(b *testing.B) {
+	ctx := context.Background()
+	db, err := OpenDemo(ctx)
+	if err != nil {
+		b.Fatalf("open demo: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	categories, err := db.ListCategories(ctx)
+	if err != nil || len(categories) == 0 {
+		b.Skip("demo has no categories")
+	}
+	seedBenchmarkTransactions(b, ctx, db, 1000, 0)
+	for i := range 12 {
+		if _, err := db.CreateRule(ctx, &core.Rule{
+			Name: fmt.Sprintf("benchmark-multi-miss-%d", i), ConditionField: "merchant_name", ConditionOp: "contains", ConditionValue: fmt.Sprintf("absent merchant %d", i),
+			ActionType: "set_category", ActionValue: categories[0].ID, Priority: 20 - i, Enabled: true,
+		}); err != nil {
+			b.Fatalf("create miss rule: %v", err)
+		}
+	}
+	if _, err := db.CreateRule(ctx, &core.Rule{
+		Name: "benchmark-multi-match", ConditionField: "merchant_name", ConditionOp: "contains", ConditionValue: "bench merchant",
+		ActionType: "set_category", ActionValue: categories[0].ID, Priority: 0, Enabled: true,
+	}); err != nil {
+		b.Fatalf("create match rule: %v", err)
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		result, err := db.ApplyRules(ctx)
+		if err != nil {
+			b.Fatalf("apply rules: %v", err)
+		}
+		if result.TransactionsUpdated != 1000 {
+			b.Fatalf("updated %d transactions, want 1000", result.TransactionsUpdated)
+		}
+	}
+}
+
 func BenchmarkUpsertImportedTransactionsSingle(b *testing.B) {
 	ctx := context.Background()
 	db, err := OpenDemo(ctx)

@@ -2,6 +2,15 @@ package core
 
 import "testing"
 
+func BenchmarkNewLocalID(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if _, err := NewLocalID("tx_"); err != nil {
+			b.Fatalf("NewLocalID: %v", err)
+		}
+	}
+}
+
 func BenchmarkFormatMinorUnits(b *testing.B) {
 	inputs := []struct {
 		minorUnits int64

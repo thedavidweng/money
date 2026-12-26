@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
@@ -100,7 +101,8 @@ func (s *SQLiteStore) UpsertTransaction(ctx context.Context, transaction *core.P
 		return err
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, err = s.db.ExecContext(ctx, transactionUpsertSQL, transactionUpsertArgs(transaction, id, accountID, now)...)
+	args := transactionUpsertArgs(nil, transaction, id, accountID, now, nil)
+	_, err = s.db.ExecContext(ctx, transactionUpsertSQL, args...)
 	return err
 }
 
@@ -110,17 +112,11 @@ func (s *SQLiteStore) UpsertTransactions(ctx context.Context, transactions []cor
 		return nil
 	}
 	deduped := dedupeProviderTransactions(transactions)
-	upsertSizes := map[int]bool{}
-	for remaining := len(deduped); remaining > 0; remaining -= 250 {
-		upsertSizes[min(250, remaining)] = true
-	}
-	for rows := range upsertSizes {
-		if _, err := s.cachedTransactionBatchUpsertStmt(ctx, rows); err != nil {
+	for _, rows := range s.stmts.chunkSizeList(len(deduped), 250) {
+		if _, err := s.cachedStmt(ctx, "transaction-batch-upsert", rows, transactionBatchUpsertSQL); err != nil {
 			return err
 		}
-	}
-	for _, rows := range batchChunkSizes(len(deduped), 250) {
-		if _, err := s.cachedLookupStmt(ctx, "provider-transactions", rows, providerTransactionLookupSQL(rows)); err != nil {
+		if _, err := s.cachedStmt(ctx, "provider-transactions", rows, providerTransactionLookupSQL); err != nil {
 			return err
 		}
 	}
@@ -134,8 +130,8 @@ func (s *SQLiteStore) UpsertTransactions(ctx context.Context, transactions []cor
 		seenAccounts[key] = struct{}{}
 		accountKeys = append(accountKeys, key)
 	}
-	for _, rows := range batchChunkSizes(len(accountKeys), 150) {
-		if _, err := s.cachedLookupStmt(ctx, "accounts", rows, accountLookupSQL(rows)); err != nil {
+	for _, rows := range s.stmts.chunkSizeList(len(accountKeys), 150) {
+		if _, err := s.cachedStmt(ctx, "accounts", rows, accountLookupSQL); err != nil {
 			return err
 		}
 	}
@@ -149,29 +145,21 @@ func (s *SQLiteStore) UpsertTransactions(ctx context.Context, transactions []cor
 	if err != nil {
 		return err
 	}
-	existingRows, err := s.existingProviderTransactionRows(ctx, tx, deduped)
+	interner := newArgInterner(len(deduped) * 2)
+	pending, err := s.changedProviderTransactions(ctx, tx, deduped, accountIDs, interner)
 	if err != nil {
 		return err
 	}
-	pending := deduped[:0]
-	for i := range deduped {
-		transaction := &deduped[i]
-		accountID := accountIDs[providerAccountKey{transaction.ProviderItemID, transaction.ProviderAccountID}]
-		key := providerTransactionKey{transaction.ProviderItemID, transaction.ProviderTransactionID}
-		if row, ok := existingRows[key]; ok && row.unchanged(transaction, accountID) {
-			continue
-		}
-		pending = append(pending, *transaction)
-	}
 	if len(pending) == 0 {
-		return tx.Commit()
+		return tx.Rollback()
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	const chunkSize = 250
+	args := make([]any, 0, min(len(pending), chunkSize)*18)
 	for start := 0; start < len(pending); start += chunkSize {
 		end := min(start+chunkSize, len(pending))
 		chunk := pending[start:end]
-		args := make([]any, 0, len(chunk)*18)
+		args = args[:0]
 		for i := range chunk {
 			transaction := &chunk[i]
 			accountID := accountIDs[providerAccountKey{transaction.ProviderItemID, transaction.ProviderAccountID}]
@@ -179,9 +167,9 @@ func (s *SQLiteStore) UpsertTransactions(ctx context.Context, transactions []cor
 			if err != nil {
 				return err
 			}
-			args = append(args, transactionUpsertArgs(transaction, id, accountID, now)...)
+			args = transactionUpsertArgs(args, transaction, id, accountID, now, interner)
 		}
-		stmt, err := s.transactionBatchUpsertStmt(ctx, tx, len(chunk))
+		stmt, err := s.txStmt(ctx, tx, "transaction-batch-upsert", len(chunk), transactionBatchUpsertSQL)
 		if err != nil {
 			return err
 		}
@@ -196,30 +184,136 @@ func (s *SQLiteStore) UpsertTransactions(ctx context.Context, transactions []cor
 	return tx.Commit()
 }
 
-func (s *SQLiteStore) cachedTransactionBatchUpsertStmt(ctx context.Context, rows int) (*sql.Stmt, error) {
-	s.transactionBatchUpsertMu.Lock()
-	defer s.transactionBatchUpsertMu.Unlock()
-	if s.transactionBatchUpsertStmts == nil {
-		s.transactionBatchUpsertStmts = make(map[int]*sql.Stmt)
+func providerTransactionLookupSQL(count int) string {
+	values := make([]string, count)
+	for i := range values {
+		values[i] = fmt.Sprintf("(?, ?, %d)", i)
 	}
-	stmt := s.transactionBatchUpsertStmts[rows]
-	if stmt == nil {
-		var err error
-		stmt, err = s.db.PrepareContext(ctx, transactionBatchUpsertSQL(rows))
+	return `SELECT v.column3, t.account_id, t.provider_account_id, t.date, t.authorized_date,
+       t.amount_minor_units, t.currency, t.name, t.merchant_name, t.category_name, t.category_source,
+       t.provider_category, t.provider_subcategory, t.pending, t.removed
+FROM (VALUES ` + strings.Join(values, ", ") + `) v
+LEFT JOIN transactions t ON t.provider_item_id = v.column1 AND t.provider_transaction_id = v.column2`
+}
+
+type existingProviderTransactionRow struct {
+	ord                 int
+	accountID           sql.RawBytes
+	providerAccountID   sql.RawBytes
+	date                sql.RawBytes
+	authorizedDate      sql.RawBytes
+	amountMinorUnits    sql.NullInt64
+	currency            sql.RawBytes
+	name                sql.RawBytes
+	merchantName        sql.RawBytes
+	categoryName        sql.RawBytes
+	categorySource      sql.RawBytes
+	providerCategory    sql.RawBytes
+	providerSubcategory sql.RawBytes
+	pending             sql.NullInt64
+	removed             sql.NullInt64
+}
+
+func (row *existingProviderTransactionRow) unchanged(transaction *core.ProviderTransaction, accountID string) bool {
+	if row.accountID == nil || !row.amountMinorUnits.Valid || !row.pending.Valid || !row.removed.Valid {
+		return false
+	}
+	categorySource := "none"
+	categoryNameValid := false
+	categoryName := ""
+	if transaction.ProviderCategory != nil && *transaction.ProviderCategory != "" {
+		categorySource = "provider"
+		categoryNameValid = true
+		categoryName = *transaction.ProviderCategory
+	}
+	return bytes.Equal(row.accountID, []byte(accountID)) &&
+		rawNullableStringEqual(row.providerAccountID, true, transaction.ProviderAccountID) &&
+		bytes.Equal(row.date, []byte(transaction.Date)) &&
+		rawNullablePtrEqual(row.authorizedDate, transaction.AuthorizedDate) &&
+		row.amountMinorUnits.Int64 == transaction.AmountMinorUnits &&
+		bytes.Equal(row.currency, []byte(transaction.Currency)) &&
+		bytes.Equal(row.name, []byte(transaction.Name)) &&
+		rawNullableStringEqual(row.merchantName, transaction.MerchantName != "", transaction.MerchantName) &&
+		rawNullableStringEqual(row.categoryName, categoryNameValid, categoryName) &&
+		bytes.Equal(row.categorySource, []byte(categorySource)) &&
+		rawNullablePtrEqual(row.providerCategory, transaction.ProviderCategory) &&
+		rawNullablePtrEqual(row.providerSubcategory, transaction.ProviderSubcategory) &&
+		row.pending.Int64 == int64(boolInt(transaction.Pending)) &&
+		row.removed.Int64 == 0
+}
+
+func rawNullablePtrEqual(value sql.RawBytes, target *string) bool {
+	if target == nil {
+		return value == nil
+	}
+	return value != nil && bytes.Equal(value, []byte(*target))
+}
+
+func rawNullableStringEqual(value sql.RawBytes, valid bool, target string) bool {
+	if !valid {
+		return value == nil
+	}
+	return value != nil && bytes.Equal(value, []byte(target))
+}
+
+func scanExistingProviderTransactionRow(rows *sql.Rows, row *existingProviderTransactionRow) error {
+	return rows.Scan(&row.ord, &row.accountID, &row.providerAccountID, &row.date, &row.authorizedDate,
+		&row.amountMinorUnits, &row.currency, &row.name, &row.merchantName, &row.categoryName, &row.categorySource,
+		&row.providerCategory, &row.providerSubcategory, &row.pending, &row.removed)
+}
+
+func (s *SQLiteStore) changedProviderTransactions(ctx context.Context, tx *sql.Tx, transactions []core.ProviderTransaction, accountIDs map[providerAccountKey]string, interner *argInterner) ([]core.ProviderTransaction, error) {
+	pending := make([]core.ProviderTransaction, 0, len(transactions))
+	const chunkSize = 250
+	for start := 0; start < len(transactions); start += chunkSize {
+		end := min(start+chunkSize, len(transactions))
+		chunk := transactions[start:end]
+		args := make([]any, 0, len(chunk)*2)
+		for i := range chunk {
+			args = append(args, interner.stringArg(chunk[i].ProviderItemID), interner.stringArg(chunk[i].ProviderTransactionID))
+		}
+		stmt, err := s.txStmt(ctx, tx, "provider-transactions", len(chunk), providerTransactionLookupSQL)
 		if err != nil {
 			return nil, err
 		}
-		s.transactionBatchUpsertStmts[rows] = stmt
+		rows, err := stmt.QueryContext(ctx, args...)
+		if err != nil {
+			_ = stmt.Close()
+			return nil, err
+		}
+		var row existingProviderTransactionRow
+		for rows.Next() {
+			row = existingProviderTransactionRow{}
+			if err := scanExistingProviderTransactionRow(rows, &row); err != nil {
+				_ = rows.Close()
+				_ = stmt.Close()
+				return nil, err
+			}
+			if row.ord < 0 || row.ord >= len(chunk) {
+				_ = rows.Close()
+				_ = stmt.Close()
+				return nil, fmt.Errorf("provider transaction lookup returned invalid ordinal %d", row.ord)
+			}
+			transaction := &chunk[row.ord]
+			accountID := accountIDs[providerAccountKey{transaction.ProviderItemID, transaction.ProviderAccountID}]
+			if !row.unchanged(transaction, accountID) {
+				pending = append(pending, *transaction)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			_ = stmt.Close()
+			return nil, err
+		}
+		if err := rows.Close(); err != nil {
+			_ = stmt.Close()
+			return nil, err
+		}
+		if err := stmt.Close(); err != nil {
+			return nil, err
+		}
 	}
-	return stmt, nil
-}
-
-func batchChunkSizes(count, chunkSize int) []int {
-	sizes := []int{}
-	for remaining := count; remaining > 0; remaining -= chunkSize {
-		sizes = append(sizes, min(chunkSize, remaining))
-	}
-	return sizes
+	return pending, nil
 }
 
 func accountLookupSQL(count int) string {
@@ -231,59 +325,6 @@ func accountLookupSQL(count int) string {
 SELECT provider_item_id, provider_account_id, id
 FROM accounts
 WHERE ` + strings.Join(clauses, " OR ")
-}
-
-func providerTransactionLookupSQL(count int) string {
-	clauses := make([]string, count)
-	for i := range clauses {
-		clauses[i] = `(provider_item_id = ? AND provider_transaction_id = ?)`
-	}
-	return `
-SELECT provider_item_id, provider_transaction_id, account_id, provider_account_id, date, authorized_date,
-       amount_minor_units, currency, name, merchant_name, category_name, category_source,
-       provider_category, provider_subcategory, pending, removed
-FROM transactions
-WHERE ` + strings.Join(clauses, " OR ")
-}
-
-func (s *SQLiteStore) cachedLookupStmt(ctx context.Context, kind string, rows int, sqlText string) (*sql.Stmt, error) {
-	key := kind + "/" + fmt.Sprint(rows)
-	s.lookupStmtMu.Lock()
-	defer s.lookupStmtMu.Unlock()
-	if s.lookupStmts == nil {
-		s.lookupStmts = make(map[string]*sql.Stmt)
-	}
-	stmt := s.lookupStmts[key]
-	if stmt == nil {
-		var err error
-		stmt, err = s.db.PrepareContext(ctx, sqlText)
-		if err != nil {
-			return nil, err
-		}
-		s.lookupStmts[key] = stmt
-	}
-	return stmt, nil
-}
-
-func (s *SQLiteStore) lookupStmt(ctx context.Context, tx *sql.Tx, kind string, rows int, sqlText string) (*sql.Stmt, error) {
-	key := kind + "/" + fmt.Sprint(rows)
-	s.lookupStmtMu.Lock()
-	stmt := s.lookupStmts[key]
-	s.lookupStmtMu.Unlock()
-	if stmt != nil {
-		return tx.StmtContext(ctx, stmt), nil
-	}
-	return tx.PrepareContext(ctx, sqlText)
-}
-
-func (s *SQLiteStore) transactionBatchUpsertStmt(ctx context.Context, tx *sql.Tx, rows int) (*sql.Stmt, error) {
-	s.transactionBatchUpsertMu.Lock()
-	stmt := s.transactionBatchUpsertStmts[rows]
-	s.transactionBatchUpsertMu.Unlock()
-	if stmt != nil {
-		return tx.StmtContext(ctx, stmt), nil
-	}
-	return tx.PrepareContext(ctx, transactionBatchUpsertSQL(rows))
 }
 
 func transactionBatchUpsertSQL(rows int) string {
@@ -325,7 +366,7 @@ func (s *SQLiteStore) existingAccountIDsForProviderAccounts(ctx context.Context,
 		for _, key := range chunk {
 			args = append(args, key.providerItemID, key.providerAccountID)
 		}
-		stmt, err := s.lookupStmt(ctx, exec, "accounts", len(chunk), accountLookupSQL(len(chunk)))
+		stmt, err := s.txStmt(ctx, exec, "accounts", len(chunk), accountLookupSQL)
 		if err != nil {
 			return nil, err
 		}
@@ -339,12 +380,14 @@ func (s *SQLiteStore) existingAccountIDsForProviderAccounts(ctx context.Context,
 			var id string
 			if err := rows.Scan(&key.providerItemID, &key.providerAccountID, &id); err != nil {
 				_ = rows.Close()
+				_ = stmt.Close()
 				return nil, err
 			}
 			accountIDs[key] = id
 		}
 		if err := rows.Err(); err != nil {
 			_ = rows.Close()
+			_ = stmt.Close()
 			return nil, err
 		}
 		if err := rows.Close(); err != nil {
@@ -363,123 +406,24 @@ func (s *SQLiteStore) existingAccountIDsForProviderAccounts(ctx context.Context,
 	return accountIDs, nil
 }
 
-type existingProviderTransactionRow struct {
-	accountID           string
-	providerAccountID   sql.NullString
-	date                string
-	authorizedDate      sql.NullString
-	amountMinorUnits    int64
-	currency            string
-	name                string
-	merchantName        sql.NullString
-	categoryName        sql.NullString
-	categorySource      string
-	providerCategory    sql.NullString
-	providerSubcategory sql.NullString
-	pending             int
-	removed             int
-}
-
-func (row *existingProviderTransactionRow) unchanged(transaction *core.ProviderTransaction, accountID string) bool {
-	categorySource := "none"
-	var categoryName sql.NullString
-	if transaction.ProviderCategory != nil && *transaction.ProviderCategory != "" {
-		categorySource = "provider"
-		categoryName = sql.NullString{String: *transaction.ProviderCategory, Valid: true}
-	}
-	return row.accountID == accountID &&
-		nullStringEquals(row.providerAccountID, sql.NullString{String: transaction.ProviderAccountID, Valid: true}) &&
-		row.date == transaction.Date &&
-		nullStringEquals(row.authorizedDate, ptrNullableString(transaction.AuthorizedDate)) &&
-		row.amountMinorUnits == transaction.AmountMinorUnits &&
-		row.currency == transaction.Currency &&
-		row.name == transaction.Name &&
-		nullStringEquals(row.merchantName, nullString(&transaction.MerchantName)) &&
-		nullStringEquals(row.categoryName, categoryName) &&
-		row.categorySource == categorySource &&
-		nullStringEquals(row.providerCategory, ptrNullableString(transaction.ProviderCategory)) &&
-		nullStringEquals(row.providerSubcategory, ptrNullableString(transaction.ProviderSubcategory)) &&
-		row.pending == boolInt(transaction.Pending) &&
-		row.removed == 0
-}
-
-func nullStringEquals(a, b sql.NullString) bool {
-	return a.Valid == b.Valid && (!a.Valid || a.String == b.String)
-}
-
-func (s *SQLiteStore) existingProviderTransactionRows(ctx context.Context, exec *sql.Tx, transactions []core.ProviderTransaction) (map[providerTransactionKey]existingProviderTransactionRow, error) {
-	keys := make([]providerTransactionKey, 0, len(transactions))
-	seen := make(map[providerTransactionKey]struct{}, len(transactions))
-	for i := range transactions {
-		key := providerTransactionKey{transactions[i].ProviderItemID, transactions[i].ProviderTransactionID}
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		keys = append(keys, key)
-	}
-	existing := make(map[providerTransactionKey]existingProviderTransactionRow, len(keys))
-	const chunkSize = 250
-	for start := 0; start < len(keys); start += chunkSize {
-		end := min(start+chunkSize, len(keys))
-		chunk := keys[start:end]
-		args := make([]any, 0, len(chunk)*2)
-		for _, key := range chunk {
-			args = append(args, key.providerItemID, key.providerTransactionID)
-		}
-		stmt, err := s.lookupStmt(ctx, exec, "provider-transactions", len(chunk), providerTransactionLookupSQL(len(chunk)))
-		if err != nil {
-			return nil, err
-		}
-		rows, err := stmt.QueryContext(ctx, args...)
-		if err != nil {
-			_ = stmt.Close()
-			return nil, err
-		}
-		for rows.Next() {
-			var key providerTransactionKey
-			var row existingProviderTransactionRow
-			if err := rows.Scan(&key.providerItemID, &key.providerTransactionID, &row.accountID, &row.providerAccountID, &row.date, &row.authorizedDate,
-				&row.amountMinorUnits, &row.currency, &row.name, &row.merchantName, &row.categoryName, &row.categorySource,
-				&row.providerCategory, &row.providerSubcategory, &row.pending, &row.removed); err != nil {
-				_ = rows.Close()
-				return nil, err
-			}
-			existing[key] = row
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		if err := rows.Close(); err != nil {
-			_ = stmt.Close()
-			return nil, err
-		}
-		if err := stmt.Close(); err != nil {
-			return nil, err
-		}
-	}
-	return existing, nil
-}
-
 type providerAccountKey struct {
 	providerItemID    string
 	providerAccountID string
 }
 
-func transactionUpsertArgs(transaction *core.ProviderTransaction, id, accountID, now string) []any {
+func transactionUpsertArgs(args []any, transaction *core.ProviderTransaction, id, accountID, now string, interner *argInterner) []any {
 	categorySource := "none"
-	var categoryName sql.NullString
+	var categoryName any
 	if transaction.ProviderCategory != nil && *transaction.ProviderCategory != "" {
 		categorySource = "provider"
-		categoryName = sql.NullString{String: *transaction.ProviderCategory, Valid: true}
+		categoryName = interner.stringArg(*transaction.ProviderCategory)
 	}
-	return []any{
-		id, accountID, transaction.ProviderItemID, transaction.ProviderTransactionID, transaction.ProviderAccountID,
-		transaction.Date, ptrNullableString(transaction.AuthorizedDate), transaction.AmountMinorUnits, transaction.Currency,
-		transaction.Name, transaction.MerchantName, categoryName, categorySource, ptrNullableString(transaction.ProviderCategory),
-		ptrNullableString(transaction.ProviderSubcategory), boolInt(transaction.Pending), now, now,
-	}
+	return append(args,
+		interner.stringArg(id), interner.stringArg(accountID), interner.stringArg(transaction.ProviderItemID), interner.stringArg(transaction.ProviderTransactionID), interner.stringArg(transaction.ProviderAccountID),
+		interner.stringArg(transaction.Date), interner.stringPtrValue(transaction.AuthorizedDate), interner.int64Arg(transaction.AmountMinorUnits), interner.stringArg(transaction.Currency),
+		interner.stringArg(transaction.Name), interner.stringArg(transaction.MerchantName), categoryName, interner.stringArg(categorySource), interner.stringPtrValue(transaction.ProviderCategory),
+		interner.stringPtrValue(transaction.ProviderSubcategory), interner.intArg(boolInt(transaction.Pending)), interner.stringArg(now), interner.stringArg(now),
+	)
 }
 
 func (s *SQLiteStore) UpsertRecurring(ctx context.Context, recurring *core.ProviderRecurring) error {

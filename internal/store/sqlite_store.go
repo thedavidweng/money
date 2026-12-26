@@ -6,11 +6,11 @@ import (
 	"database/sql"
 	_ "embed"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	_ "github.com/ncruces/go-sqlite3/driver"
@@ -38,11 +38,8 @@ var performanceIndexesMigration string
 var round2IndexesMigration string
 
 type SQLiteStore struct {
-	db                          *sql.DB
-	transactionBatchUpsertMu    sync.Mutex
-	transactionBatchUpsertStmts map[int]*sql.Stmt
-	lookupStmtMu                sync.Mutex
-	lookupStmts                 map[string]*sql.Stmt
+	db    *sql.DB
+	stmts *stmtCache
 }
 
 func OpenEncrypted(ctx context.Context, path string, key []byte) (*SQLiteStore, error) {
@@ -61,7 +58,7 @@ func OpenEncrypted(ctx context.Context, path string, key []byte) (*SQLiteStore, 
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	store := &SQLiteStore{db: db}
+	store := &SQLiteStore{db: db, stmts: newStmtCache()}
 	if err := store.runMigrations(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -76,7 +73,7 @@ func OpenDemo(ctx context.Context) (*SQLiteStore, error) {
 	}
 	db.SetMaxOpenConns(1)
 
-	store := &SQLiteStore{db: db}
+	store := &SQLiteStore{db: db, stmts: newStmtCache()}
 	if err := store.runMigrations(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -89,19 +86,8 @@ func OpenDemo(ctx context.Context) (*SQLiteStore, error) {
 }
 
 func (s *SQLiteStore) Close() error {
-	s.transactionBatchUpsertMu.Lock()
-	for rows, stmt := range s.transactionBatchUpsertStmts {
-		_ = stmt.Close()
-		delete(s.transactionBatchUpsertStmts, rows)
-	}
-	s.transactionBatchUpsertMu.Unlock()
-	s.lookupStmtMu.Lock()
-	for key, stmt := range s.lookupStmts {
-		_ = stmt.Close()
-		delete(s.lookupStmts, key)
-	}
-	s.lookupStmtMu.Unlock()
-	return s.db.Close()
+	stmtErr := s.stmts.close()
+	return errors.Join(stmtErr, s.db.Close())
 }
 
 type schemaMigration struct {
