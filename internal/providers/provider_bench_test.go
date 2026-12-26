@@ -5,7 +5,54 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	plaid "github.com/plaid/plaid-go/v49/legacy"
 )
+
+var (
+	benchmarkSignature    string
+	benchmarkTransactions []Transaction
+)
+
+func BenchmarkSnapTradeSignRequest(b *testing.B) {
+	content := SnapTradeLoginRequest{ConnectionType: "read", CustomRedirect: "https://money.example/callback"}
+	query := "clientId=PERS-TEST&timestamp=1715123456&userId=user%40example.com&userSecret=secret%3D%26%3C"
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var err error
+		benchmarkSignature, err = signSnapTradeRequest("consumer-secret", content, "/snapTrade/login", query)
+		if err != nil {
+			b.Fatalf("sign request: %v", err)
+		}
+	}
+}
+
+func BenchmarkPlaidSyncPageMapping(b *testing.B) {
+	added := make([]plaid.Transaction, 500)
+	for i := range added {
+		added[i] = plaid.Transaction{
+			AccountId:     "acc_1",
+			Amount:        -float64(i) / 100,
+			Date:          "2026-06-01",
+			Name:          "Added transaction",
+			TransactionId: fmt.Sprintf("tx_added_%d", i),
+		}
+	}
+	modified := make([]plaid.Transaction, 100)
+	for i := range modified {
+		modified[i] = plaid.Transaction{
+			AccountId:     "acc_2",
+			Amount:        -float64(i) / 50,
+			Date:          "2026-06-02",
+			Name:          "Modified transaction",
+			TransactionId: fmt.Sprintf("tx_modified_%d", i),
+		}
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		benchmarkTransactions = mapPlaidSyncPageTransactions("plaid:item_bench", added, modified)
+	}
+}
 
 func BenchmarkSnapTradeEightAccountSync(b *testing.B) {
 	ctx := context.Background()

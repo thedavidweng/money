@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -44,6 +45,52 @@ func TestSignSnapTradeRequestMatchesCanonicalJSONSpec(t *testing.T) {
 	wantNil := base64.StdEncoding.EncodeToString(macNil.Sum(nil))
 	if nilSig != wantNil {
 		t.Fatalf("nil sig = %q, want %q", nilSig, wantNil)
+	}
+}
+
+func TestHMACSHA256SumMatchesStdlib(t *testing.T) {
+	for _, keyLen := range []int{1, 32, sha256.BlockSize, sha256.BlockSize + 1, 100} {
+		key := bytes.Repeat([]byte{0x5a}, keyLen)
+		message := []byte(`{"content":{"a":1},"path":"/symbols","query":"clientId=CID"}`)
+		got := hmacSHA256Sum(key, message)
+		mac := hmac.New(sha256.New, key)
+		_, _ = mac.Write(message)
+		want := mac.Sum(nil)
+		if !bytes.Equal(got[:], want) {
+			t.Fatalf("key len %d: got %x, want %x", keyLen, got, want)
+		}
+	}
+}
+
+func TestMarshalCanonicalJSONMatchesEncodingJSON(t *testing.T) {
+	invalidUTF8 := string([]byte{'x', 0xff, 'y'})
+	values := []any{
+		nil,
+		map[string]any{
+			"z":       "last",
+			"a":       1,
+			"escaped": "\"\\\b\f\n\r\t\x00<>&\u2028\u2029" + invalidUTF8,
+			"nested":  map[string]any{"b": true, "a": []any{nil, -2, 1.5, "x"}},
+		},
+		SnapTradeLoginRequest{Broker: "fidelity", ConnectionType: "read", CustomRedirect: "https://money.example/<callback>?a=1&b=2"},
+		snapTradeSignaturePayload{Content: map[string]any{"b": 2, "a": 1}, Path: "/symbols/<x>", Query: "clientId=CID&redirect=<>&"},
+		map[string]any{"small": float64(1e-7), "large": float64(1e21), "negative": -0.25},
+	}
+	for i, value := range values {
+		got, err := marshalCanonicalJSON(value)
+		if err != nil {
+			t.Fatalf("case %d marshal: %v", i, err)
+		}
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(value); err != nil {
+			t.Fatalf("case %d reference marshal: %v", i, err)
+		}
+		want := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+		if !bytes.Equal(got, want) {
+			t.Fatalf("case %d got %q, want %q", i, got, want)
+		}
 	}
 }
 
@@ -268,6 +315,83 @@ func TestSnapTradeProviderQueryTransactionsUsesDateRange(t *testing.T) {
 	}
 }
 
+func TestFetchSnapTradeTransactionsParallelBoundsWorkersAndPreservesOrder(t *testing.T) {
+	accounts := make([]SnapTradeAccount, 0, 10)
+	for i := 0; i < 10; i++ {
+		accounts = append(accounts, SnapTradeAccount{ID: fmt.Sprintf("acct_%d", i), Currency: "USD"})
+	}
+	client := &trackingSnapTradeClient{}
+	results, err := fetchSnapTradeTransactionsParallel(context.Background(), client, accounts, "2026-12-01", "2026-12-19")
+	if err != nil {
+		t.Fatalf("fetch transactions: %v", err)
+	}
+	if len(results) != len(accounts) {
+		t.Fatalf("results len = %d, want %d", len(results), len(accounts))
+	}
+	for i := range accounts {
+		if len(results[i]) != 1 || results[i][0].ID != accounts[i].ID+"_tx" {
+			t.Fatalf("results[%d] = %#v", i, results[i])
+		}
+	}
+	if client.maxActive == 0 || client.maxActive > providerFanoutWorkers(len(accounts)) {
+		t.Fatalf("max active = %d, want 1..%d", client.maxActive, providerFanoutWorkers(len(accounts)))
+	}
+}
+
+func TestFetchSnapTradeTransactionsParallelReturnsLowestIndexError(t *testing.T) {
+	errFirst := errors.New("first account failed")
+	errSecond := errors.New("second account failed")
+	accounts := []SnapTradeAccount{
+		{ID: "acct_0"}, {ID: "acct_1"}, {ID: "acct_2"}, {ID: "acct_3"},
+	}
+	client := &fakeSnapTradeClient{errByAccount: map[string]error{
+		"acct_1": errFirst,
+		"acct_2": errSecond,
+	}}
+	if _, err := fetchSnapTradeTransactionsParallel(context.Background(), client, accounts, "", ""); !errors.Is(err, errFirst) {
+		t.Fatalf("error = %v, want lowest-index error %v", err, errFirst)
+	}
+}
+
+func TestSnapTradeProviderSyncKeepsAccountBatchesIndependent(t *testing.T) {
+	client := &fakeSnapTradeClient{
+		accounts: []SnapTradeAccount{{ID: "acc_1", Currency: "USD"}, {ID: "acc_2", Currency: "USD"}},
+		txByAccount: map[string][]SnapTradeTransaction{
+			"acc_1": {{ID: "tx_1", Date: "2026-12-10", Currency: "USD"}},
+			"acc_2": {{ID: "tx_2", Date: "2026-12-10", Currency: "USD"}},
+		},
+	}
+	provider := snapTradeProvider{client: client}
+	sink := &failSecondBatchSink{err: errors.New("second batch failed")}
+
+	_, err := provider.Sync(context.Background(), &ProviderItem{ID: "pi_1", EncryptedAccessToken: []byte("token")}, sink)
+	if err == nil || !strings.Contains(err.Error(), "second batch failed") {
+		t.Fatalf("sync error = %v", err)
+	}
+	if len(sink.transactions) != 1 || sink.transactions[0].ProviderTransactionID != "tx_1" {
+		t.Fatalf("first account batch was not preserved: %#v", sink.transactions)
+	}
+}
+
+type failSecondBatchSink struct {
+	recordingSyncSink
+	calls int
+	err   error
+}
+
+func (s *failSecondBatchSink) UpsertTransactions(ctx context.Context, transactions []Transaction) error {
+	s.calls++
+	if s.calls == 2 {
+		return s.err
+	}
+	for i := range transactions {
+		if err := s.UpsertTransaction(ctx, &transactions[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func TestSnapTradeTransactionsWithoutIDsRemainDistinct(t *testing.T) {
 	txs := []SnapTradeTransaction{
 		{Date: "2026-12-10T00:00:00Z", Type: "FEE", Description: "FEE", Amount: -1.25, Currency: "USD"},
@@ -337,6 +461,59 @@ func TestSnapTradeClientParsesCashAndOptionPositions(t *testing.T) {
 	}
 	if len(positions) != 2 || positions[0].SecurityID != "snaptrade:cash:EUR" || positions[0].Currency != "EUR" || positions[1].Multiplier != 100 || positions[1].CostBasis == nil || *positions[1].CostBasis != 2 {
 		t.Fatalf("positions = %#v", positions)
+	}
+}
+
+func TestSnapTradeClientEscapesStaticQueryParameters(t *testing.T) {
+	fixedTime := time.Unix(1715123456, 0).UTC()
+	var rawQuery string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer server.Close()
+	client, err := NewSnapTradeClient(&SnapTradeClientConfig{
+		ClientID: "cid+test", ConsumerKey: "key", UserID: "user@example.com", UserSecret: "secret=&<",
+		BaseURL: server.URL, HTTPClient: server.Client(), Now: func() time.Time { return fixedTime },
+	})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	if _, err := client.ListAuthorizations(context.Background()); err != nil {
+		t.Fatalf("list authorizations: %v", err)
+	}
+	want := "clientId=cid%2Btest&timestamp=1715123456&userId=user%40example.com&userSecret=secret%3D%26%3C"
+	if rawQuery != want {
+		t.Fatalf("raw query = %q, want %q", rawQuery, want)
+	}
+}
+
+func TestSnapTradeClientRejectsTrailingJSON(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{"whitespace", "{\"results\":[]} \n\t", false},
+		{"whitespace only", " \n\t", true},
+		{"trailing value", "{\"results\":[]} {}", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			client, err := NewSnapTradeClient(&SnapTradeClientConfig{ClientID: "cid", ConsumerKey: "key", BaseURL: server.URL, HTTPClient: server.Client()})
+			if err != nil {
+				t.Fatalf("new client: %v", err)
+			}
+			_, err = client.ListAccounts(context.Background())
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error = %v, want error %t", err, tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -437,6 +614,27 @@ func TestSnapTradeClientRetriesOnRateLimit(t *testing.T) {
 	}
 }
 
+type trackingSnapTradeClient struct {
+	fakeSnapTradeClient
+	mu        sync.Mutex
+	active    int
+	maxActive int
+}
+
+func (c *trackingSnapTradeClient) ListTransactions(ctx context.Context, accountID, startDate, endDate string) ([]SnapTradeTransaction, error) {
+	c.mu.Lock()
+	c.active++
+	if c.active > c.maxActive {
+		c.maxActive = c.active
+	}
+	c.mu.Unlock()
+	time.Sleep(2 * time.Millisecond)
+	c.mu.Lock()
+	c.active--
+	c.mu.Unlock()
+	return []SnapTradeTransaction{{ID: accountID + "_tx", Date: "2026-12-10", Currency: "USD"}}, nil
+}
+
 type fakeSnapTradeClient struct {
 	mu            sync.Mutex
 	auths         []SnapTradeAuthorization
@@ -444,6 +642,7 @@ type fakeSnapTradeClient struct {
 	accounts      []SnapTradeAccount
 	txByAccount   map[string][]SnapTradeTransaction
 	posByAccount  map[string][]SnapTradePosition
+	errByAccount  map[string]error
 	lastStartDate string
 	lastEndDate   string
 }
@@ -461,6 +660,9 @@ func (f *fakeSnapTradeClient) ListAccounts(ctx context.Context) ([]SnapTradeAcco
 }
 
 func (f *fakeSnapTradeClient) ListTransactions(ctx context.Context, accountID, startDate, endDate string) ([]SnapTradeTransaction, error) {
+	if err := f.errByAccount[accountID]; err != nil {
+		return nil, err
+	}
 	f.mu.Lock()
 	f.lastStartDate = startDate
 	f.lastEndDate = endDate

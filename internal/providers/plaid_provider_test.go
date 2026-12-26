@@ -4,7 +4,9 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	plaid "github.com/plaid/plaid-go/v49/legacy"
 
@@ -405,10 +407,127 @@ func TestPlaidProviderQueriesDateRangeByProduct(t *testing.T) {
 					t.Fatalf("request = %#v", request)
 				}
 			}
+			slices.Sort(requests)
 			if !slices.Equal(ids, tc.wantIDs) || !slices.Equal(requests, tc.wantRequests) {
 				t.Fatalf("transaction IDs = %v, product requests = %v", ids, requests)
 			}
 		})
+	}
+}
+
+func TestPlaidProviderQueryOverlapsBankAndInvestmentFetches(t *testing.T) {
+	client := &plaidOverlapClient{fakePlaidLinkTokenClient: fakePlaidLinkTokenClient{
+		queriedTransactions:    []plaid.Transaction{{TransactionId: "bank"}},
+		investmentTransactions: []plaid.InvestmentTransaction{{InvestmentTransactionId: "brokerage"}},
+	}}
+	provider := plaidProvider{client: client}
+	rows, err := provider.QueryTransactions(context.Background(), &ProviderItem{
+		EncryptedAccessToken: []byte("access-token"), Products: []string{"transactions", "investments"},
+	}, "2026-11-01", "2026-11-30")
+	if err != nil {
+		t.Fatalf("query transactions: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("rows = %#v", rows)
+	}
+	if !client.bankSawInvestment() || !client.investmentSawBank() {
+		t.Fatalf("bank/investment fetches did not overlap: bank saw investment %t, investment saw bank %t", client.bankSawInvestment(), client.investmentSawBank())
+	}
+}
+
+type plaidOverlapClient struct {
+	fakePlaidLinkTokenClient
+	mu                     sync.Mutex
+	bankStarted            bool
+	investmentStarted      bool
+	bankObservedInvestment bool
+	investmentObservedBank bool
+}
+
+func (c *plaidOverlapClient) SyncTransactions(ctx context.Context, accessToken, cursor string) (plaid.TransactionsSyncResponse, error) {
+	c.mu.Lock()
+	c.bankStarted = true
+	observed := c.investmentStarted
+	c.mu.Unlock()
+	if !observed {
+		time.Sleep(20 * time.Millisecond)
+		c.mu.Lock()
+		observed = c.investmentStarted
+		c.mu.Unlock()
+	}
+	c.mu.Lock()
+	c.bankObservedInvestment = observed
+	c.mu.Unlock()
+	return c.fakePlaidLinkTokenClient.SyncTransactions(ctx, accessToken, cursor)
+}
+
+func (c *plaidOverlapClient) GetTransactions(ctx context.Context, accessToken, startDate, endDate string) ([]plaid.Transaction, error) {
+	c.mu.Lock()
+	c.bankStarted = true
+	observed := c.investmentStarted
+	c.mu.Unlock()
+	if !observed {
+		time.Sleep(20 * time.Millisecond)
+		c.mu.Lock()
+		observed = c.investmentStarted
+		c.mu.Unlock()
+	}
+	c.mu.Lock()
+	c.bankObservedInvestment = observed
+	c.mu.Unlock()
+	return c.fakePlaidLinkTokenClient.GetTransactions(ctx, accessToken, startDate, endDate)
+}
+
+func (c *plaidOverlapClient) GetInvestmentTransactions(ctx context.Context, accessToken, startDate, endDate string) ([]plaid.InvestmentTransaction, error) {
+	c.mu.Lock()
+	c.investmentStarted = true
+	observed := c.bankStarted
+	c.mu.Unlock()
+	if !observed {
+		time.Sleep(20 * time.Millisecond)
+		c.mu.Lock()
+		observed = c.bankStarted
+		c.mu.Unlock()
+	}
+	c.mu.Lock()
+	c.investmentObservedBank = observed
+	c.mu.Unlock()
+	return c.fakePlaidLinkTokenClient.GetInvestmentTransactions(ctx, accessToken, startDate, endDate)
+}
+
+func (c *plaidOverlapClient) bankSawInvestment() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.bankObservedInvestment
+}
+
+func (c *plaidOverlapClient) investmentSawBank() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.investmentObservedBank
+}
+
+func TestPlaidProviderSyncOverlapsFetchesAndSerializesWrites(t *testing.T) {
+	client := &plaidOverlapClient{fakePlaidLinkTokenClient: fakePlaidLinkTokenClient{
+		transactionPages: []plaid.TransactionsSyncResponse{{
+			Added:      []plaid.Transaction{{TransactionId: "bank", AccountId: "checking", Date: "2026-11-01", Amount: -1}},
+			NextCursor: "cursor-next",
+			HasMore:    false,
+		}},
+		investmentTransactions: []plaid.InvestmentTransaction{{InvestmentTransactionId: "investment", AccountId: "brokerage", Date: "2026-11-01", Amount: 1}},
+	}}
+	provider := plaidProvider{client: client}
+	sink := &recordingSyncSink{}
+	if _, err := provider.Sync(context.Background(), &ProviderItem{
+		ID: "pi_mixed", EncryptedAccessToken: []byte("access-token"), Products: []string{"transactions", "investments"},
+	}, sink); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if !client.bankSawInvestment() || !client.investmentSawBank() {
+		t.Fatalf("bank/investment sync fetches did not overlap: bank saw investment %t, investment saw bank %t", client.bankSawInvestment(), client.investmentSawBank())
+	}
+	if !slices.Equal(sink.calls, []string{"transaction:bank", "transaction:investment"}) {
+		t.Fatalf("sink calls = %v, want bank writes before investment writes", sink.calls)
 	}
 }
 
@@ -419,7 +538,7 @@ func TestUpsertTransactionsFallsBackToSingleUpserts(t *testing.T) {
 		{ProviderTransactionID: "tx_2"},
 	}
 
-	if err := upsertTransactions(context.Background(), sink, transactions); err != nil {
+	if err := UpsertTransactions(context.Background(), sink, transactions); err != nil {
 		t.Fatalf("upsert transactions: %v", err)
 	}
 	if len(sink.calls) != 2 || sink.calls[0] != "transaction:tx_1" || sink.calls[1] != "transaction:tx_2" {
@@ -584,6 +703,7 @@ func TestPlaidProviderQueryHoldingsRequiresAccessToken(t *testing.T) {
 }
 
 type fakePlaidLinkTokenClient struct {
+	mu                     sync.Mutex
 	request                plaid.LinkTokenCreateRequest
 	searchRequest          plaid.InstitutionsSearchRequest
 	linkToken              string
@@ -639,8 +759,10 @@ func (c *fakePlaidLinkTokenClient) GetAccounts(ctx context.Context, accessToken 
 }
 
 func (c *fakePlaidLinkTokenClient) SyncTransactions(ctx context.Context, accessToken, cursor string) (plaid.TransactionsSyncResponse, error) {
+	c.mu.Lock()
 	c.transactionRequests = append(c.transactionRequests, plaidTransactionRequest{accessToken: accessToken, cursor: cursor})
 	index := len(c.transactionRequests) - 1
+	c.mu.Unlock()
 	if index >= len(c.transactionPages) {
 		return plaid.TransactionsSyncResponse{}, nil
 	}
@@ -648,12 +770,16 @@ func (c *fakePlaidLinkTokenClient) SyncTransactions(ctx context.Context, accessT
 }
 
 func (c *fakePlaidLinkTokenClient) GetTransactions(ctx context.Context, accessToken, startDate, endDate string) ([]plaid.Transaction, error) {
+	c.mu.Lock()
 	c.dateRangeRequests = append(c.dateRangeRequests, plaidDateRangeRequest{"bank", accessToken, startDate, endDate})
+	c.mu.Unlock()
 	return c.queriedTransactions, nil
 }
 
 func (c *fakePlaidLinkTokenClient) GetInvestmentTransactions(ctx context.Context, accessToken, startDate, endDate string) ([]plaid.InvestmentTransaction, error) {
+	c.mu.Lock()
 	c.dateRangeRequests = append(c.dateRangeRequests, plaidDateRangeRequest{"investments", accessToken, startDate, endDate})
+	c.mu.Unlock()
 	return c.investmentTransactions, nil
 }
 

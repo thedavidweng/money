@@ -150,28 +150,15 @@ func (p bridgeProvider) ExchangeLinkToken(ctx context.Context, session *LinkSess
 	if err != nil {
 		return LinkedItem{}, err
 	}
-	seen := map[string]bool{}
-	for _, id := range session.ExistingProviderItemIDs {
-		seen[id] = true
+	item, err := pollForNewItem(ctx, p.pollInterval, session.ExistingProviderItemIDs, func(ctx context.Context) ([]BridgeItem, error) {
+		return client.ListBridgeItems(ctx, session.ProviderAccessToken)
+	}, func(item *BridgeItem) string {
+		return item.ID
+	}, nil)
+	if err != nil {
+		return LinkedItem{}, err
 	}
-	ticker := time.NewTicker(p.pollInterval)
-	defer ticker.Stop()
-	for {
-		items, err := client.ListBridgeItems(ctx, session.ProviderAccessToken)
-		if err != nil {
-			return LinkedItem{}, err
-		}
-		for _, item := range items {
-			if !seen[item.ID] {
-				return p.linkedItem(session, item)
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return LinkedItem{}, ctx.Err()
-		case <-ticker.C:
-		}
-	}
+	return p.linkedItem(session, item)
 }
 
 func (p bridgeProvider) Sync(ctx context.Context, item *ProviderItem, sink SyncSink) (SyncResult, error) {
@@ -211,7 +198,7 @@ func (p bridgeProvider) Sync(ctx context.Context, item *ProviderItem, sink SyncS
 		return SyncResult{}, err
 	}
 	nextCursor := item.TransactionCursor
-	batchSink, useBatch := sink.(batchTransactionSink)
+	_, useBatch := sink.(batchTransactionSink)
 	var mapped []Transaction
 	if useBatch {
 		mapped = make([]Transaction, 0, len(transactions))
@@ -222,7 +209,7 @@ func (p bridgeProvider) Sync(ctx context.Context, item *ProviderItem, sink SyncS
 		}
 		flushing := mapped
 		mapped = nil
-		if err := batchSink.UpsertTransactions(ctx, flushing); err != nil {
+		if err := UpsertTransactions(ctx, sink, flushing); err != nil {
 			return err
 		}
 		if item.TransactionCursor == "" {
