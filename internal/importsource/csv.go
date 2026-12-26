@@ -54,14 +54,15 @@ func (c *CSVImporter) Import(ctx context.Context, store ImportStore, batchID str
 			break
 		}
 	}
+
+	records, err := parseCSVRecords(reader, columns)
+	if err != nil {
+		return Result{}, ImportError{Code: "INVALID_CSV", Message: err.Error()}
+	}
+	if len(records) == 0 {
+		return Result{}, ImportError{Code: "EMPTY_CSV", Message: "CSV has no data rows"}
+	}
 	if missingColumn != "" {
-		hasRows, scanErr := scanCSVRows(reader)
-		if scanErr != nil {
-			return Result{}, ImportError{Code: "INVALID_CSV", Message: scanErr.Error()}
-		}
-		if !hasRows {
-			return Result{}, ImportError{Code: "EMPTY_CSV", Message: "CSV has no data rows"}
-		}
 		return Result{}, ImportError{Code: "MISSING_COLUMN", Message: fmt.Sprintf("required column %q not found", missingColumn)}
 	}
 
@@ -69,36 +70,15 @@ func (c *CSVImporter) Import(ctx context.Context, store ImportStore, batchID str
 	accountIDsByName := make(map[string]string)
 	source := importProvenance("csv", batchID)
 	writer := newTxBatchWriter(ctx, store, &result, csvTxBatchWriter)
-	hasher := newRowHasher()
-	rowNumber := 1
-	hasRows := false
 
-	for {
-		row, readErr := reader.Read()
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return result, ImportError{Code: "INVALID_CSV", Message: readErr.Error()}
-		}
-		rowNumber++
-		if len(row) == 0 {
-			continue
-		}
-		hasRows = true
-
-		amountMinor, amountErr := parseCSVAmount(cellAt(row, columns.amount))
-		if amountErr != nil {
+	for i := range records {
+		record := &records[i]
+		if !record.amountValid {
 			result.DuplicatesSkipped++
 			continue
 		}
 
-		accountName := cellAt(row, columns.accountName)
-		if accountName == "" {
-			accountName = "CSV Import"
-		}
-		currency := cellAt(row, columns.currency)
-		accountID, ok := accountIDsByName[accountName]
+		accountID, ok := accountIDsByName[record.accountName]
 		if !ok {
 			accID, err := core.NewLocalID("acc_")
 			if err != nil {
@@ -106,16 +86,16 @@ func (c *CSVImporter) Import(ctx context.Context, store ImportStore, batchID str
 			}
 			newAcc := core.Account{
 				ID:                       accID,
-				Name:                     accountName,
+				Name:                     record.accountName,
 				Type:                     "other_asset",
 				CurrentBalanceMinorUnits: 0,
-				Currency:                 currency,
+				Currency:                 record.currency,
 				Source:                   source,
 			}
 			if err := store.UpsertImportedAccount(ctx, &newAcc); err != nil {
-				return result, fmt.Errorf("upsert account %q: %w", accountName, err)
+				return result, fmt.Errorf("upsert account %q: %w", record.accountName, err)
 			}
-			accountIDsByName[accountName] = newAcc.ID
+			accountIDsByName[record.accountName] = newAcc.ID
 			accountID = newAcc.ID
 			result.AccountsImported++
 		}
@@ -127,27 +107,23 @@ func (c *CSVImporter) Import(ctx context.Context, store ImportStore, batchID str
 		tx := core.Transaction{
 			ID:               txID,
 			AccountID:        accountID,
-			Date:             cellAt(row, columns.date),
-			AmountMinorUnits: amountMinor,
-			Currency:         currency,
-			Name:             cellAt(row, columns.name),
+			Date:             record.date,
+			AmountMinorUnits: record.amountMinor,
+			Currency:         record.currency,
+			Name:             record.name,
 			CategorySource:   "none",
 			Source:           source,
 		}
-		rowHash := hasher.csvRow(row)
 		if writer.useBatchStore() {
-			if err := writer.addBatch(&tx, rowHash, rowNumber); err != nil {
+			if err := writer.addBatch(&tx, record.rowHash, record.rowNumber); err != nil {
 				return result, err
 			}
-		} else if err := writer.addSingular(tx, rowHash, rowNumber); err != nil {
+		} else if err := writer.addSingular(tx, record.rowHash, record.rowNumber); err != nil {
 			return result, err
 		}
 	}
 	if err := writer.flush(); err != nil {
 		return result, err
-	}
-	if !hasRows {
-		return Result{}, ImportError{Code: "EMPTY_CSV", Message: "CSV has no data rows"}
 	}
 
 	return result, nil
@@ -161,20 +137,51 @@ type csvColumns struct {
 	accountName int
 }
 
-func scanCSVRows(reader *csv.Reader) (bool, error) {
-	hasRows := false
+type csvParsedRecord struct {
+	rowNumber   int
+	date        string
+	amountMinor int64
+	amountValid bool
+	name        string
+	currency    string
+	accountName string
+	rowHash     string
+}
+
+func parseCSVRecords(reader *csv.Reader, columns csvColumns) ([]csvParsedRecord, error) {
+	hasher := newRowHasher()
+	records := make([]csvParsedRecord, 0, initialImportRecordsCapacity)
+	rowNumber := 1
 	for {
 		row, err := reader.Read()
 		if err == io.EOF {
-			return hasRows, nil
+			break
 		}
 		if err != nil {
-			return false, err
+			return nil, err
 		}
-		if len(row) > 0 {
-			hasRows = true
+		rowNumber++
+		if len(row) == 0 {
+			continue
 		}
+
+		accountName := cellAt(row, columns.accountName)
+		if accountName == "" {
+			accountName = "CSV Import"
+		}
+		amountMinor, amountErr := parseCSVAmount(cellAt(row, columns.amount))
+		records = appendImportRow(records, csvParsedRecord{
+			rowNumber:   rowNumber,
+			date:        cellAt(row, columns.date),
+			amountMinor: amountMinor,
+			amountValid: amountErr == nil,
+			name:        cellAt(row, columns.name),
+			currency:    cellAt(row, columns.currency),
+			accountName: accountName,
+			rowHash:     hasher.csvRow(row),
+		})
 	}
+	return records, nil
 }
 
 func columnIndex(colIndex map[string]int, col string) int {

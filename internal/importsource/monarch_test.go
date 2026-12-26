@@ -88,6 +88,44 @@ func TestMonarchImporter_Import_BuffersTransactionsWhenAccountsComeLater(t *test
 	}
 }
 
+func TestMonarchImporter_Import_InvalidLateJSONWritesNothing(t *testing.T) {
+	var input strings.Builder
+	input.WriteString(`{"accounts":[{"id":"m_acc","name":"Bank","type":"CHECKING","subtype":"","balance":100,"currency":"USD"}],"transactions":[`)
+	for i := 0; i < 501; i++ {
+		if i > 0 {
+			input.WriteByte(',')
+		}
+		fmt.Fprintf(&input, `{"id":"m_tx_%d","account_id":"m_acc","date":"2026-05-01","amount":-1,"currency":"USD","name":"Test","merchant_name":"Test","category":"Coffee","pending":false}`, i)
+	}
+	input.WriteString(`],}`)
+	store := &mockBatchImportStore{inserted: true}
+
+	_, err := (&MonarchImporter{}).Import(context.Background(), store, "batch1", strings.NewReader(input.String()))
+	importErr, ok := err.(ImportError)
+	if !ok || importErr.Code != "INVALID_JSON" {
+		t.Fatalf("err = %v, want INVALID_JSON", err)
+	}
+	if len(store.accounts) != 0 || len(store.transactions) != 0 {
+		t.Fatalf("invalid import wrote %d accounts, %d transactions; want zero", len(store.accounts), len(store.transactions))
+	}
+}
+
+func TestMonarchImporter_Import_RepeatedTransactionsUsesLastSection(t *testing.T) {
+	input := `{"accounts":[{"id":"m_acc","name":"Bank","type":"CHECKING","subtype":"","balance":100,"currency":"USD"}],"transactions":[{"id":"m_tx","account_id":"m_acc","date":"2026-05-01","amount":-1,"currency":"USD","name":"Test","merchant_name":"Test","category":"Coffee","pending":false}],"Transactions":[]}`
+	store := &mockImportStore{inserted: true}
+
+	result, err := (&MonarchImporter{}).Import(context.Background(), store, "batch1", strings.NewReader(input))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.AccountsImported != 1 || result.TransactionsImported != 0 {
+		t.Fatalf("imported %d accounts and %d transactions, want 1 and 0", result.AccountsImported, result.TransactionsImported)
+	}
+	if len(store.transactions) != 0 {
+		t.Fatalf("transactions written = %d, want 0", len(store.transactions))
+	}
+}
+
 func TestMonarchImporter_Import_CategoryPointersRemainStableAcrossBatches(t *testing.T) {
 	var input strings.Builder
 	input.WriteString(`{"accounts":[{"id":"m_acc","name":"Bank","type":"CHECKING","subtype":"","balance":100,"currency":"USD"}],"transactions":[`)

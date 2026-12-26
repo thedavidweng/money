@@ -28,17 +28,9 @@ func (m *MonarchImporter) Name() string {
 }
 
 func (m *MonarchImporter) Import(ctx context.Context, store ImportStore, batchID string, r io.Reader) (Result, error) {
-	decoder := json.NewDecoder(r)
-	token, err := decoder.Token()
+	payload, err := parseMonarchPayload(r)
 	if err != nil {
 		return Result{}, ImportError{Code: "INVALID_JSON", Message: err.Error()}
-	}
-	if token == nil {
-		return Result{}, nil
-	}
-	delim, ok := token.(json.Delim)
-	if !ok || delim != '{' {
-		return Result{}, ImportError{Code: "INVALID_JSON", Message: "expected Monarch export object"}
 	}
 
 	result := Result{}
@@ -50,66 +42,12 @@ func (m *MonarchImporter) Import(ctx context.Context, store ImportStore, batchID
 		writer: &writer,
 		now:    time.Now().UTC().Format(time.RFC3339),
 		source: importProvenance("monarch", batchID),
-		hasher: newRowHasher(),
 	}
-	var pendingAccounts []monarchAccount
-	hasPendingAccounts := false
-
-	for decoder.More() {
-		keyToken, err := decoder.Token()
-		if err != nil {
-			return result, ImportError{Code: "INVALID_JSON", Message: err.Error()}
-		}
-		key, ok := keyToken.(string)
-		if !ok {
-			return result, ImportError{Code: "INVALID_JSON", Message: "expected Monarch export key"}
-		}
-		switch {
-		case strings.EqualFold(key, "accounts"):
-			accounts, err := decodeMonarchAccounts(decoder)
-			if err != nil {
-				return result, ImportError{Code: "INVALID_JSON", Message: err.Error()}
-			}
-			pendingAccounts = accounts
-			hasPendingAccounts = true
-		case strings.EqualFold(key, "transactions"):
-			if hasPendingAccounts {
-				if err := state.importAccounts(pendingAccounts); err != nil {
-					return result, err
-				}
-				pendingAccounts = nil
-				hasPendingAccounts = false
-			}
-			if state.accountsReady {
-				err = decodeMonarchTransactions(decoder, &state.hasher, state.processTransaction)
-			} else {
-				state.bufferedTransactions = state.bufferedTransactions[:0]
-				err = decodeMonarchTransactions(decoder, &state.hasher, state.bufferTransaction)
-			}
-			if err != nil {
-				if importErr, ok := err.(ImportError); ok {
-					return result, importErr
-				}
-				return result, ImportError{Code: "INVALID_JSON", Message: err.Error()}
-			}
-		default:
-			var ignored json.RawMessage
-			if err := decoder.Decode(&ignored); err != nil {
-				return result, ImportError{Code: "INVALID_JSON", Message: err.Error()}
-			}
-		}
+	if err := state.importAccounts(payload.accounts); err != nil {
+		return result, err
 	}
-	if _, err := decoder.Token(); err != nil {
-		return result, ImportError{Code: "INVALID_JSON", Message: err.Error()}
-	}
-
-	if hasPendingAccounts {
-		if err := state.importAccounts(pendingAccounts); err != nil {
-			return result, err
-		}
-	}
-	for i := range state.bufferedTransactions {
-		if err := state.processTransaction(&state.bufferedTransactions[i]); err != nil {
+	for i := range payload.transactions {
+		if err := state.processTransaction(&payload.transactions[i]); err != nil {
 			return result, err
 		}
 	}
@@ -120,23 +58,14 @@ func (m *MonarchImporter) Import(ctx context.Context, store ImportStore, batchID
 	return result, nil
 }
 
-// Intern category headers without letting distinct categories make streaming memory unbounded.
-const monarchCategoryCacheSize = 1024
-
 type monarchImportState struct {
-	ctx                  context.Context
-	store                ImportStore
-	result               *Result
-	writer               *txBatchWriter
-	now                  string
-	source               core.Source
-	hasher               rowHasher
-	accountIDMap         map[string]string
-	accountsReady        bool
-	bufferedTransactions []monarchParsedTransaction
-	categories           map[string]*string
-	lastCategory         string
-	lastCategoryPointer  *string
+	ctx          context.Context
+	store        ImportStore
+	result       *Result
+	writer       *txBatchWriter
+	now          string
+	source       core.Source
+	accountIDMap map[string]string
 }
 
 func (s *monarchImportState) importAccounts(accounts []monarchAccount) error {
@@ -163,12 +92,6 @@ func (s *monarchImportState) importAccounts(accounts []monarchAccount) error {
 		}
 		s.result.AccountsImported++
 	}
-	s.accountsReady = true
-	return nil
-}
-
-func (s *monarchImportState) bufferTransaction(mt *monarchParsedTransaction) error {
-	s.bufferedTransactions = append(s.bufferedTransactions, *mt)
 	return nil
 }
 
@@ -196,35 +119,12 @@ func (s *monarchImportState) processTransaction(mt *monarchParsedTransaction) er
 		LastChangedAt:    s.now,
 	}
 	if mt.Category != "" {
-		tx.CategoryName = s.categoryPointer(mt.Category)
+		tx.CategoryName = &mt.Category
 	}
 	if s.writer.useBatchStore() {
 		return s.writer.addBatch(&tx, mt.RowHash, 0)
 	}
 	return s.writer.addSingular(tx, mt.RowHash, 0)
-}
-
-func (s *monarchImportState) categoryPointer(value string) *string {
-	if value == s.lastCategory {
-		return s.lastCategoryPointer
-	}
-	if pointer, ok := s.categories[value]; ok {
-		s.lastCategory = value
-		s.lastCategoryPointer = pointer
-		return pointer
-	}
-	if s.categories == nil {
-		s.categories = make(map[string]*string)
-	}
-	if len(s.categories) >= monarchCategoryCacheSize {
-		clear(s.categories)
-	}
-	pointer := new(string)
-	*pointer = value
-	s.categories[value] = pointer
-	s.lastCategory = value
-	s.lastCategoryPointer = pointer
-	return pointer
 }
 
 type monarchAccount struct {
@@ -260,33 +160,87 @@ type monarchParsedTransaction struct {
 	RowHash      string
 }
 
-func decodeMonarchAccounts(decoder *json.Decoder) ([]monarchAccount, error) {
+type monarchParsedPayload struct {
+	accounts     []monarchAccount
+	transactions []monarchParsedTransaction
+}
+
+func parseMonarchPayload(r io.Reader) (monarchParsedPayload, error) {
+	decoder := json.NewDecoder(r)
 	token, err := decoder.Token()
 	if err != nil {
-		return nil, err
+		return monarchParsedPayload{}, err
 	}
 	if token == nil {
-		return nil, nil
+		return monarchParsedPayload{}, nil
+	}
+	delim, ok := token.(json.Delim)
+	if !ok || delim != '{' {
+		return monarchParsedPayload{}, fmt.Errorf("expected Monarch export object")
+	}
+
+	payload := monarchParsedPayload{
+		accounts:     make([]monarchAccount, 0, initialImportAccountsCapacity),
+		transactions: make([]monarchParsedTransaction, 0, initialImportRecordsCapacity),
+	}
+	hasher := newRowHasher()
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return monarchParsedPayload{}, err
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return monarchParsedPayload{}, fmt.Errorf("expected Monarch export key")
+		}
+		switch {
+		case strings.EqualFold(key, "accounts"):
+			payload.accounts = payload.accounts[:0]
+			if err := decodeMonarchAccounts(decoder, &payload.accounts); err != nil {
+				return monarchParsedPayload{}, err
+			}
+		case strings.EqualFold(key, "transactions"):
+			payload.transactions = payload.transactions[:0]
+			if err := decodeMonarchTransactions(decoder, &payload.transactions, &hasher); err != nil {
+				return monarchParsedPayload{}, err
+			}
+		default:
+			var ignored json.RawMessage
+			if err := decoder.Decode(&ignored); err != nil {
+				return monarchParsedPayload{}, err
+			}
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return monarchParsedPayload{}, err
+	}
+	return payload, nil
+}
+
+func decodeMonarchAccounts(decoder *json.Decoder, accounts *[]monarchAccount) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	if token == nil {
+		return nil
 	}
 	delim, ok := token.(json.Delim)
 	if !ok || delim != '[' {
-		return nil, fmt.Errorf("expected Monarch accounts array")
+		return fmt.Errorf("expected Monarch accounts array")
 	}
-	var accounts []monarchAccount
 	for decoder.More() {
 		var account monarchAccount
 		if err := decoder.Decode(&account); err != nil {
-			return nil, err
+			return err
 		}
-		accounts = append(accounts, account)
+		*accounts = appendImportRow(*accounts, account)
 	}
-	if _, err := decoder.Token(); err != nil {
-		return nil, err
-	}
-	return accounts, nil
+	_, err = decoder.Token()
+	return err
 }
 
-func decodeMonarchTransactions(decoder *json.Decoder, hasher *rowHasher, accept func(*monarchParsedTransaction) error) error {
+func decodeMonarchTransactions(decoder *json.Decoder, transactions *[]monarchParsedTransaction, hasher *rowHasher) error {
 	token, err := decoder.Token()
 	if err != nil {
 		return err
@@ -316,9 +270,7 @@ func decodeMonarchTransactions(decoder *json.Decoder, hasher *rowHasher, accept 
 			Pending:      row.Pending,
 			RowHash:      hasher.monarchRow(&row),
 		}
-		if err := accept(&parsed); err != nil {
-			return err
-		}
+		*transactions = appendImportRow(*transactions, parsed)
 	}
 	_, err = decoder.Token()
 	return err

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/thedavidweng/money/internal/core"
 )
@@ -61,6 +62,18 @@ func DefaultRegistry() *Registry {
 	r.Register(&MonarchImporter{})
 	r.Register(&CSVImporter{})
 	return r
+}
+
+const (
+	initialImportRecordsCapacity  = 1024
+	initialImportAccountsCapacity = 16
+)
+
+func appendImportRow[T any](rows []T, row T) []T {
+	if len(rows) == cap(rows) {
+		rows = slices.Grow(rows, cap(rows))
+	}
+	return append(rows, row)
 }
 
 func importProvenance(sourceName, batchID string) core.Source {

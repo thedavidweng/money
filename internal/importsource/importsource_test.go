@@ -473,18 +473,23 @@ func BenchmarkCSVImport(b *testing.B) {
 	}
 }
 
-func TestCSVImporter_Import_InvalidLaterRow(t *testing.T) {
-	csv := "date,amount,name,currency\n2024-01-01,10.00,Coffee,USD\n2024-01-02,5.00,\"unterminated,USD\n"
-	store := &mockImportStore{inserted: true}
+func TestCSVImporter_Import_InvalidLaterRowWritesNothing(t *testing.T) {
+	var input strings.Builder
+	input.WriteString("date,amount,name,currency\n")
+	for i := 0; i < 501; i++ {
+		fmt.Fprintf(&input, "2024-01-01,%d.00,Coffee %d,USD\n", i+1, i)
+	}
+	input.WriteString("2024-01-02,5.00,\"unterminated,USD\n")
+	store := &mockBatchImportStore{inserted: true}
 	c := &CSVImporter{}
 
-	_, err := c.Import(context.Background(), store, "batch1", strings.NewReader(csv))
+	_, err := c.Import(context.Background(), store, "batch1", strings.NewReader(input.String()))
 	importErr, ok := err.(ImportError)
 	if !ok || importErr.Code != "INVALID_CSV" {
 		t.Fatalf("err = %v, want INVALID_CSV", err)
 	}
-	if len(store.accounts) != 1 || len(store.transactions) != 1 {
-		t.Fatalf("streamed rows before invalid row = %d accounts, %d transactions; want 1 and 1", len(store.accounts), len(store.transactions))
+	if len(store.accounts) != 0 || len(store.transactions) != 0 {
+		t.Fatalf("invalid import wrote %d accounts, %d transactions; want zero", len(store.accounts), len(store.transactions))
 	}
 }
 
