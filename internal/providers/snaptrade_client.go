@@ -645,18 +645,22 @@ func hmacSHA256Sum(key, message []byte) [sha256.Size]byte {
 	} else {
 		copy(keyBlock[:], key)
 	}
-	inner := make([]byte, sha256.BlockSize+len(message))
+	var innerPad, outerPad [sha256.BlockSize]byte
 	for i := range keyBlock {
-		inner[i] = keyBlock[i] ^ 0x36
+		innerPad[i] = keyBlock[i] ^ 0x36
+		outerPad[i] = keyBlock[i] ^ 0x5c
 	}
-	copy(inner[sha256.BlockSize:], message)
-	innerDigest := sha256.Sum256(inner)
-	var outer [sha256.BlockSize + sha256.Size]byte
-	for i := range keyBlock {
-		outer[i] = keyBlock[i] ^ 0x5c
-	}
-	copy(outer[sha256.BlockSize:], innerDigest[:])
-	return sha256.Sum256(outer[:])
+	innerHash := sha256.New()
+	innerHash.Write(innerPad[:])
+	innerHash.Write(message)
+	var innerDigest [sha256.Size]byte
+	innerHash.Sum(innerDigest[:0])
+	outerHash := sha256.New()
+	outerHash.Write(outerPad[:])
+	outerHash.Write(innerDigest[:])
+	var out [sha256.Size]byte
+	outerHash.Sum(out[:0])
+	return out
 }
 
 func marshalCanonicalJSON(v any) ([]byte, error) {
