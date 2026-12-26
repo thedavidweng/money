@@ -34,16 +34,48 @@ func (m *MonarchImporter) Import(ctx context.Context, store ImportStore, batchID
 	}
 
 	result := Result{}
-	accountIDMap := make(map[string]string, len(payload.accounts))
-	now := time.Now().UTC().Format(time.RFC3339)
-	source := importProvenance("monarch", batchID)
+	writer := newTxBatchWriter(ctx, store, &result, monarchTxBatchWriter)
+	state := monarchImportState{
+		ctx:    ctx,
+		store:  store,
+		result: &result,
+		writer: &writer,
+		now:    time.Now().UTC().Format(time.RFC3339),
+		source: importProvenance("monarch", batchID),
+	}
+	if err := state.importAccounts(payload.accounts); err != nil {
+		return result, err
+	}
+	for i := range payload.transactions {
+		if err := state.processTransaction(&payload.transactions[i]); err != nil {
+			return result, err
+		}
+	}
+	if err := writer.flush(); err != nil {
+		return result, err
+	}
 
-	for _, ma := range payload.accounts {
+	return result, nil
+}
+
+type monarchImportState struct {
+	ctx          context.Context
+	store        ImportStore
+	result       *Result
+	writer       *txBatchWriter
+	now          string
+	source       core.Source
+	accountIDMap map[string]string
+}
+
+func (s *monarchImportState) importAccounts(accounts []monarchAccount) error {
+	s.accountIDMap = make(map[string]string, len(accounts))
+	for _, ma := range accounts {
 		localID, err := core.NewLocalID("acc_")
 		if err != nil {
-			return result, ImportError{Code: "ID_GENERATION_FAILED", Message: err.Error()}
+			return ImportError{Code: "ID_GENERATION_FAILED", Message: err.Error()}
 		}
-		accountIDMap[ma.ID] = localID
+		s.accountIDMap[ma.ID] = localID
 
 		acc := core.Account{
 			ID:                       localID,
@@ -52,91 +84,47 @@ func (m *MonarchImporter) Import(ctx context.Context, store ImportStore, batchID
 			Subtype:                  ma.Subtype,
 			CurrentBalanceMinorUnits: int64(ma.Balance * 100),
 			Currency:                 ma.Currency,
-			Source:                   source,
-			UpdatedAt:                now,
+			Source:                   s.source,
+			UpdatedAt:                s.now,
 		}
-		if err := store.UpsertImportedAccount(ctx, &acc); err != nil {
-			return result, ImportError{Code: "ACCOUNT_WRITE_FAILED", Message: err.Error()}
+		if err := s.store.UpsertImportedAccount(s.ctx, &acc); err != nil {
+			return ImportError{Code: "ACCOUNT_WRITE_FAILED", Message: err.Error()}
 		}
-		result.AccountsImported++
+		s.result.AccountsImported++
+	}
+	return nil
+}
+
+func (s *monarchImportState) processTransaction(mt *monarchParsedTransaction) error {
+	accountID, ok := s.accountIDMap[mt.AccountID]
+	if !ok {
+		return ImportError{Code: "UNKNOWN_ACCOUNT", Message: fmt.Sprintf("transaction references unknown account %q", mt.AccountID)}
 	}
 
-	batchStore, useBatchStore := store.(BatchImportStore)
-	txs := make([]core.Transaction, 0, importStoreBatchSize)
-	rowHashes := make([]string, 0, importStoreBatchSize)
-	recordOutcome := func(inserted bool, possibleDuplicates []string) {
-		if inserted {
-			result.TransactionsImported++
-		} else {
-			result.DuplicatesSkipped++
-		}
-		result.PossibleDuplicates = append(result.PossibleDuplicates, possibleDuplicates...)
+	txID, err := core.NewLocalID("tx_")
+	if err != nil {
+		return ImportError{Code: "ID_GENERATION_FAILED", Message: err.Error()}
 	}
-
-	flush := func() error {
-		if len(txs) == 0 {
-			return nil
-		}
-		inserted, possibleDuplicates, err := upsertImportedTransactionBatch(ctx, batchStore, txs, rowHashes)
-		if err != nil {
-			return ImportError{Code: "TRANSACTION_WRITE_FAILED", Message: err.Error()}
-		}
-		for i, wasInserted := range inserted {
-			recordOutcome(wasInserted, possibleDuplicates[i])
-		}
-		txs = txs[:0]
-		rowHashes = rowHashes[:0]
-		return nil
+	tx := core.Transaction{
+		ID:               txID,
+		AccountID:        accountID,
+		Date:             mt.Date,
+		AmountMinorUnits: mt.AmountMinor,
+		Currency:         mt.Currency,
+		Name:             mt.Name,
+		MerchantName:     mt.MerchantName,
+		Pending:          mt.Pending,
+		CategorySource:   "import",
+		Source:           s.source,
+		LastChangedAt:    s.now,
 	}
-
-	for i := range payload.transactions {
-		mt := &payload.transactions[i]
-		accountID, ok := accountIDMap[mt.AccountID]
-		if !ok {
-			return result, ImportError{Code: "UNKNOWN_ACCOUNT", Message: fmt.Sprintf("transaction references unknown account %q", mt.AccountID)}
-		}
-
-		txID, err := core.NewLocalID("tx_")
-		if err != nil {
-			return result, ImportError{Code: "ID_GENERATION_FAILED", Message: err.Error()}
-		}
-		tx := core.Transaction{
-			ID:               txID,
-			AccountID:        accountID,
-			Date:             mt.Date,
-			AmountMinorUnits: mt.AmountMinor,
-			Currency:         mt.Currency,
-			Name:             mt.Name,
-			MerchantName:     mt.MerchantName,
-			Pending:          mt.Pending,
-			CategorySource:   "import",
-			Source:           source,
-			LastChangedAt:    now,
-		}
-		if mt.Category != "" {
-			tx.CategoryName = &mt.Category
-		}
-		if !useBatchStore {
-			inserted, possibleDuplicates, err := store.UpsertImportedTransaction(ctx, &tx, mt.RowHash)
-			if err != nil {
-				return result, ImportError{Code: "TRANSACTION_WRITE_FAILED", Message: err.Error()}
-			}
-			recordOutcome(inserted, possibleDuplicates)
-			continue
-		}
-		txs = append(txs, tx)
-		rowHashes = append(rowHashes, mt.RowHash)
-		if len(txs) == importStoreBatchSize {
-			if err := flush(); err != nil {
-				return result, err
-			}
-		}
+	if mt.Category != "" {
+		tx.CategoryName = &mt.Category
 	}
-	if err := flush(); err != nil {
-		return result, err
+	if s.writer.useBatchStore() {
+		return s.writer.addBatch(&tx, mt.RowHash, 0)
 	}
-
-	return result, nil
+	return s.writer.addSingular(tx, mt.RowHash, 0)
 }
 
 type monarchAccount struct {
@@ -191,7 +179,10 @@ func parseMonarchPayload(r io.Reader) (monarchParsedPayload, error) {
 		return monarchParsedPayload{}, fmt.Errorf("expected Monarch export object")
 	}
 
-	var payload monarchParsedPayload
+	payload := monarchParsedPayload{
+		accounts:     make([]monarchAccount, 0, initialImportAccountsCapacity),
+		transactions: make([]monarchParsedTransaction, 0, initialImportRecordsCapacity),
+	}
 	hasher := newRowHasher()
 	for decoder.More() {
 		keyToken, err := decoder.Token()
@@ -204,12 +195,12 @@ func parseMonarchPayload(r io.Reader) (monarchParsedPayload, error) {
 		}
 		switch {
 		case strings.EqualFold(key, "accounts"):
-			payload.accounts = nil
+			payload.accounts = payload.accounts[:0]
 			if err := decodeMonarchAccounts(decoder, &payload.accounts); err != nil {
 				return monarchParsedPayload{}, err
 			}
 		case strings.EqualFold(key, "transactions"):
-			payload.transactions = nil
+			payload.transactions = payload.transactions[:0]
 			if err := decodeMonarchTransactions(decoder, &payload.transactions, &hasher); err != nil {
 				return monarchParsedPayload{}, err
 			}
@@ -243,7 +234,7 @@ func decodeMonarchAccounts(decoder *json.Decoder, accounts *[]monarchAccount) er
 		if err := decoder.Decode(&account); err != nil {
 			return err
 		}
-		*accounts = append(*accounts, account)
+		*accounts = appendImportRow(*accounts, account)
 	}
 	_, err = decoder.Token()
 	return err
@@ -261,12 +252,14 @@ func decodeMonarchTransactions(decoder *json.Decoder, transactions *[]monarchPar
 	if !ok || delim != '[' {
 		return fmt.Errorf("expected Monarch transactions array")
 	}
+	var row monarchTransaction
+	var parsed monarchParsedTransaction
 	for decoder.More() {
-		var row monarchTransaction
+		row = monarchTransaction{}
 		if err := decoder.Decode(&row); err != nil {
 			return err
 		}
-		*transactions = append(*transactions, monarchParsedTransaction{
+		parsed = monarchParsedTransaction{
 			AccountID:    row.AccountID,
 			Date:         row.Date,
 			AmountMinor:  int64(row.Amount * 100),
@@ -276,7 +269,8 @@ func decodeMonarchTransactions(decoder *json.Decoder, transactions *[]monarchPar
 			Category:     row.Category,
 			Pending:      row.Pending,
 			RowHash:      hasher.monarchRow(&row),
-		})
+		}
+		*transactions = appendImportRow(*transactions, parsed)
 	}
 	_, err = decoder.Token()
 	return err

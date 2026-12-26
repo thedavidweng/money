@@ -2,7 +2,11 @@ package importsource
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -72,8 +76,24 @@ func TestParseCSVAmount(t *testing.T) {
 		{"thousands separator", "1,000.00", 100000, false},
 		{"whitespace", "  100.00  ", 10000, false},
 		{"zero", "0", 0, false},
+		{"rounds half away from zero", "1.005", 101, false},
+		{"rounds negative half away from zero", "-1.005", -101, false},
+		{"rounds fractional cents", "2.675", 268, false},
+		{"does not round below half", "2.674", 267, false},
+		{"currency before sign", "$-42.99", -4299, false},
+		{"plus sign after currency", "€+75.25", 7525, false},
+		{"fraction without leading zero", ".5", 50, false},
+		{"trailing decimal point", "1.", 100, false},
+		{"exponent", "1e2", 10000, false},
+		{"negative exponent", "1e-2", 1, false},
 		{"empty", "", 0, true},
 		{"invalid", "abc", 0, true},
+		{"multiple decimal points", "1.2.3", 0, true},
+		{"sign after digit", "1-2", 0, true},
+		{"maximum int64 cents", "92233720368547758.07", math.MaxInt64, false},
+		{"overflow", "92233720368547758.08", 0, true},
+		{"minimum int64 cents", "-92233720368547758.08", math.MinInt64, false},
+		{"negative overflow", "-92233720368547758.09", 0, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -85,6 +105,34 @@ func TestParseCSVAmount(t *testing.T) {
 				t.Errorf("got %d, want %d", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestParseCSVAmountFixedPointNoAllocs(t *testing.T) {
+	allocs := testing.AllocsPerRun(1000, func() {
+		if _, err := parseCSVAmount("$-1,234.56"); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("parseCSVAmount allocations = %v, want 0", allocs)
+	}
+}
+
+func TestHashCSVRowLongCellsFlushScratch(t *testing.T) {
+	hasher := newRowHasher()
+	for _, size := range []int{255, 256, 257, 511, 512, 513, 1000} {
+		row := []string{strings.Repeat("a", size), "x"}
+		var input strings.Builder
+		for _, cell := range row {
+			input.WriteString(cell)
+			input.WriteByte('\n')
+		}
+		sum := sha256.Sum256([]byte(input.String()))
+		want := hex.EncodeToString(sum[:])[:16]
+		if got := hasher.csvRow(row); got != want {
+			t.Errorf("size %d hash = %q, want %q", size, got, want)
+		}
 	}
 }
 
@@ -182,6 +230,26 @@ func TestCSVImporter_Import_UsesBatchStoreIn500RowChunks(t *testing.T) {
 	}
 }
 
+type failingImportStore struct {
+	err error
+}
+
+func (s *failingImportStore) UpsertImportedAccount(ctx context.Context, account *core.Account) error {
+	return nil
+}
+
+func (s *failingImportStore) UpsertImportedTransaction(ctx context.Context, tx *core.Transaction, sourceRowHash string) (inserted bool, duplicateIDs []string, err error) {
+	return false, nil, s.err
+}
+
+type failingBatchImportStore struct {
+	failingImportStore
+}
+
+func (s *failingBatchImportStore) UpsertImportedTransactions(ctx context.Context, txs []core.Transaction, sourceRowHashes []string) (insertedFlags []bool, duplicateIDs [][]string, err error) {
+	return nil, nil, s.err
+}
+
 type countingSingularStore struct {
 	mockImportStore
 	singularCalls int
@@ -190,6 +258,35 @@ type countingSingularStore struct {
 func (m *countingSingularStore) UpsertImportedTransaction(ctx context.Context, tx *core.Transaction, sourceRowHash string) (inserted bool, duplicateIDs []string, err error) {
 	m.singularCalls++
 	return m.mockImportStore.UpsertImportedTransaction(ctx, tx, sourceRowHash)
+}
+
+func TestTxBatchWriterErrorShapes(t *testing.T) {
+	writeErr := errors.New("write failed")
+	tx := core.Transaction{ID: "tx_1"}
+
+	csvResult := Result{}
+	csvWriter := newTxBatchWriter(context.Background(), &failingImportStore{err: writeErr}, &csvResult, csvTxBatchWriter)
+	if err := csvWriter.addSingular(tx, "hash", 7); err == nil || !strings.Contains(err.Error(), "upsert transaction row 7: write failed") {
+		t.Fatalf("csv singular error = %v, want row-scoped write error", err)
+	}
+
+	monarchResult := Result{}
+	monarchWriter := newTxBatchWriter(context.Background(), &failingImportStore{err: writeErr}, &monarchResult, monarchTxBatchWriter)
+	err := monarchWriter.addSingular(tx, "hash", 7)
+	importErr, ok := err.(ImportError)
+	if !ok || importErr.Code != "TRANSACTION_WRITE_FAILED" {
+		t.Fatalf("monarch singular error = %v, want TRANSACTION_WRITE_FAILED", err)
+	}
+
+	batchResult := Result{}
+	batchStore := &failingBatchImportStore{failingImportStore: failingImportStore{err: writeErr}}
+	batchWriter := newTxBatchWriter(context.Background(), batchStore, &batchResult, csvTxBatchWriter)
+	if err := batchWriter.addBatch(&tx, "hash", 7); err != nil {
+		t.Fatalf("buffering batch row: %v", err)
+	}
+	if err := batchWriter.flush(); err == nil || !strings.Contains(err.Error(), "upsert transaction row 7: write failed") {
+		t.Fatalf("csv batch error = %v, want row-scoped write error", err)
+	}
 }
 
 func TestCSVImporter_Import_UsesSingularFallbackWithoutBatchStore(t *testing.T) {
@@ -377,17 +474,22 @@ func BenchmarkCSVImport(b *testing.B) {
 }
 
 func TestCSVImporter_Import_InvalidLaterRowWritesNothing(t *testing.T) {
-	csv := "date,amount,name,currency\n2024-01-01,10.00,Coffee,USD\n2024-01-02,5.00,\"unterminated,USD\n"
-	store := &mockImportStore{inserted: true}
+	var input strings.Builder
+	input.WriteString("date,amount,name,currency\n")
+	for i := 0; i < 501; i++ {
+		fmt.Fprintf(&input, "2024-01-01,%d.00,Coffee %d,USD\n", i+1, i)
+	}
+	input.WriteString("2024-01-02,5.00,\"unterminated,USD\n")
+	store := &mockBatchImportStore{inserted: true}
 	c := &CSVImporter{}
 
-	_, err := c.Import(context.Background(), store, "batch1", strings.NewReader(csv))
+	_, err := c.Import(context.Background(), store, "batch1", strings.NewReader(input.String()))
 	importErr, ok := err.(ImportError)
 	if !ok || importErr.Code != "INVALID_CSV" {
 		t.Fatalf("err = %v, want INVALID_CSV", err)
 	}
 	if len(store.accounts) != 0 || len(store.transactions) != 0 {
-		t.Fatalf("store written before CSV was validated: %d accounts, %d transactions", len(store.accounts), len(store.transactions))
+		t.Fatalf("invalid import wrote %d accounts, %d transactions; want zero", len(store.accounts), len(store.transactions))
 	}
 }
 
@@ -396,5 +498,13 @@ func TestCSVImporter_Import_HeaderOnlyWithMissingColumnIsEmpty(t *testing.T) {
 	importErr, ok := err.(ImportError)
 	if !ok || importErr.Code != "EMPTY_CSV" {
 		t.Fatalf("err = %v, want EMPTY_CSV", err)
+	}
+}
+
+func TestCSVImporter_Import_MissingColumnMalformedRowIsInvalidCSV(t *testing.T) {
+	_, err := (&CSVImporter{}).Import(context.Background(), &mockImportStore{}, "batch1", strings.NewReader("date,amount\n2024-01-01,\"unterminated\n"))
+	importErr, ok := err.(ImportError)
+	if !ok || importErr.Code != "INVALID_CSV" {
+		t.Fatalf("err = %v, want INVALID_CSV", err)
 	}
 }

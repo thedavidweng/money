@@ -8,38 +8,72 @@ import (
 )
 
 type rowHasher struct {
-	h       hash.Hash
-	sum     [sha256.Size]byte
-	encoded [sha256.Size * 2]byte
-	scratch []byte
+	h          hash.Hash
+	sum        [sha256.Size]byte
+	encoded    [sha256.Size * 2]byte
+	scratch    [256]byte
+	scratchLen int
+	streamed   bool
 }
 
 func newRowHasher() rowHasher {
-	return rowHasher{h: sha256.New(), scratch: make([]byte, 0, 256)}
+	return rowHasher{h: sha256.New()}
 }
 
 func (h *rowHasher) finish(length int) string {
-	_, _ = h.h.Write(h.scratch)
+	if !h.streamed {
+		digest := sha256.Sum256(h.scratch[:h.scratchLen])
+		hex.Encode(h.encoded[:length], digest[:length/2])
+		return string(h.encoded[:length])
+	}
+	h.flushScratch()
 	digest := h.h.Sum(h.sum[:0])
-	hex.Encode(h.encoded[:], digest)
+	hex.Encode(h.encoded[:length], digest[:length/2])
 	return string(h.encoded[:length])
 }
 
+func (h *rowHasher) flushScratch() {
+	if h.scratchLen == 0 {
+		return
+	}
+	_, _ = h.h.Write(h.scratch[:h.scratchLen])
+	h.scratchLen = 0
+	h.streamed = true
+}
+
 func (h *rowHasher) writeString(value string) {
-	h.scratch = append(h.scratch, value...)
+	for value != "" {
+		n := copy(h.scratch[h.scratchLen:], value)
+		h.scratchLen += n
+		value = value[n:]
+		if h.scratchLen == len(h.scratch) {
+			h.flushScratch()
+		}
+	}
 }
 
 func (h *rowHasher) writeInt(value int64) {
-	h.scratch = strconv.AppendInt(h.scratch, value, 10)
+	if len(h.scratch)-h.scratchLen < 32 {
+		h.flushScratch()
+	}
+	end := len(strconv.AppendInt(h.scratch[:h.scratchLen], value, 10))
+	h.scratchLen = end
 }
 
 func (h *rowHasher) writeBool(value bool) {
-	h.scratch = strconv.AppendBool(h.scratch, value)
+	if len(h.scratch)-h.scratchLen < 8 {
+		h.flushScratch()
+	}
+	end := len(strconv.AppendBool(h.scratch[:h.scratchLen], value))
+	h.scratchLen = end
 }
 
 func (h *rowHasher) reset() {
-	h.h.Reset()
-	h.scratch = h.scratch[:0]
+	if h.streamed {
+		h.h.Reset()
+	}
+	h.scratchLen = 0
+	h.streamed = false
 }
 
 func (h *rowHasher) csvRow(row []string) string {

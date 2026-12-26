@@ -2,7 +2,10 @@ package importsource
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -63,6 +66,86 @@ func TestMonarchImporter_Import_CaseInsensitiveTopLevelKeys(t *testing.T) {
 	}
 	if result.AccountsImported != 1 || result.TransactionsImported != 1 {
 		t.Fatalf("imported %d accounts and %d transactions, want 1 and 1", result.AccountsImported, result.TransactionsImported)
+	}
+}
+
+func TestMonarchImporter_Import_BuffersTransactionsWhenAccountsComeLater(t *testing.T) {
+	input := `{"transactions":[{"id":"m_tx","account_id":"m_acc","date":"2026-05-01","amount":-1,"currency":"USD","name":"Test","merchant_name":"Test","category":"Coffee","pending":false}],"accounts":[{"id":"m_acc","name":"Bank","type":"CHECKING","subtype":"","balance":100,"currency":"USD"}]}`
+	store := &mockImportStore{inserted: true}
+
+	result, err := (&MonarchImporter{}).Import(context.Background(), store, "batch1", strings.NewReader(input))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.AccountsImported != 1 || result.TransactionsImported != 1 {
+		t.Fatalf("imported %d accounts and %d transactions, want 1 and 1", result.AccountsImported, result.TransactionsImported)
+	}
+	if len(store.transactions) != 1 || store.transactions[0].AccountID != store.accounts[0].ID {
+		t.Fatalf("transaction account mismatch: %#v", store.transactions)
+	}
+	if store.transactions[0].CategoryName == nil || *store.transactions[0].CategoryName != "Coffee" {
+		t.Fatalf("category = %v, want Coffee", store.transactions[0].CategoryName)
+	}
+}
+
+func TestMonarchImporter_Import_InvalidLateJSONWritesNothing(t *testing.T) {
+	var input strings.Builder
+	input.WriteString(`{"accounts":[{"id":"m_acc","name":"Bank","type":"CHECKING","subtype":"","balance":100,"currency":"USD"}],"transactions":[`)
+	for i := 0; i < 501; i++ {
+		if i > 0 {
+			input.WriteByte(',')
+		}
+		fmt.Fprintf(&input, `{"id":"m_tx_%d","account_id":"m_acc","date":"2026-05-01","amount":-1,"currency":"USD","name":"Test","merchant_name":"Test","category":"Coffee","pending":false}`, i)
+	}
+	input.WriteString(`],}`)
+	store := &mockBatchImportStore{inserted: true}
+
+	_, err := (&MonarchImporter{}).Import(context.Background(), store, "batch1", strings.NewReader(input.String()))
+	importErr, ok := err.(ImportError)
+	if !ok || importErr.Code != "INVALID_JSON" {
+		t.Fatalf("err = %v, want INVALID_JSON", err)
+	}
+	if len(store.accounts) != 0 || len(store.transactions) != 0 {
+		t.Fatalf("invalid import wrote %d accounts, %d transactions; want zero", len(store.accounts), len(store.transactions))
+	}
+}
+
+func TestMonarchImporter_Import_RepeatedTransactionsUsesLastSection(t *testing.T) {
+	input := `{"accounts":[{"id":"m_acc","name":"Bank","type":"CHECKING","subtype":"","balance":100,"currency":"USD"}],"transactions":[{"id":"m_tx","account_id":"m_acc","date":"2026-05-01","amount":-1,"currency":"USD","name":"Test","merchant_name":"Test","category":"Coffee","pending":false}],"Transactions":[]}`
+	store := &mockImportStore{inserted: true}
+
+	result, err := (&MonarchImporter{}).Import(context.Background(), store, "batch1", strings.NewReader(input))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.AccountsImported != 1 || result.TransactionsImported != 0 {
+		t.Fatalf("imported %d accounts and %d transactions, want 1 and 0", result.AccountsImported, result.TransactionsImported)
+	}
+	if len(store.transactions) != 0 {
+		t.Fatalf("transactions written = %d, want 0", len(store.transactions))
+	}
+}
+
+func TestMonarchImporter_Import_CategoryPointersRemainStableAcrossBatches(t *testing.T) {
+	var input strings.Builder
+	input.WriteString(`{"accounts":[{"id":"m_acc","name":"Bank","type":"CHECKING","subtype":"","balance":100,"currency":"USD"}],"transactions":[`)
+	for i := 0; i < 1100; i++ {
+		if i > 0 {
+			input.WriteByte(',')
+		}
+		fmt.Fprintf(&input, `{"id":"m_tx_%d","account_id":"m_acc","date":"2026-05-01","amount":-1,"currency":"USD","name":"Test","merchant_name":"Test","category":"Category %d","pending":false}`, i, i)
+	}
+	input.WriteString(`]}`)
+	store := &mockBatchImportStore{inserted: true}
+
+	if _, err := (&MonarchImporter{}).Import(context.Background(), store, "batch1", strings.NewReader(input.String())); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := *store.transactions[0].CategoryName; got != "Category 0" {
+		t.Fatalf("first category = %q, want Category 0", got)
+	}
+	if got := *store.transactions[1099].CategoryName; got != "Category 1099" {
+		t.Fatalf("last category = %q, want Category 1099", got)
 	}
 }
 
@@ -267,6 +350,35 @@ func TestMonarchImporter_HashConsistency(t *testing.T) {
 	h3 := hashMonarchRow(&mt2)
 	if h1 == h3 {
 		t.Errorf("different amounts produced same hash: %s", h1)
+	}
+}
+
+func TestMonarchImporter_HashLongFieldsFlushScratch(t *testing.T) {
+	hasher := newRowHasher()
+	for _, size := range []int{255, 256, 257, 511, 512, 513, 1000} {
+		mt := monarchTransaction{
+			ID: strings.Repeat("i", size), AccountID: "acc", Date: "2026-05-01",
+			Amount: -10.5, Currency: "USD", Name: strings.Repeat("n", size), Pending: true,
+		}
+		var input strings.Builder
+		input.WriteString(mt.ID)
+		input.WriteByte('|')
+		input.WriteString(mt.AccountID)
+		input.WriteByte('|')
+		input.WriteString(mt.Date)
+		input.WriteByte('|')
+		input.WriteString(strconv.FormatInt(int64(mt.Amount*100), 10))
+		input.WriteByte('|')
+		input.WriteString(mt.Currency)
+		input.WriteByte('|')
+		input.WriteString(mt.Name)
+		input.WriteByte('|')
+		input.WriteString(strconv.FormatBool(mt.Pending))
+		sum := sha256.Sum256([]byte(input.String()))
+		want := hex.EncodeToString(sum[:])
+		if got := hasher.monarchRow(&mt); got != want {
+			t.Errorf("size %d hash = %q, want %q", size, got, want)
+		}
 	}
 }
 
