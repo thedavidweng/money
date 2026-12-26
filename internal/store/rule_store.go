@@ -13,8 +13,8 @@ import (
 	"github.com/thedavidweng/money/internal/core"
 )
 
-func (s *SQLiteStore) ListRules(ctx context.Context) ([]core.Rule, error) {
-	rows, err := s.db.QueryContext(ctx, `
+func listRules(ctx context.Context, q sqlExecer) ([]core.Rule, error) {
+	rows, err := q.QueryContext(ctx, `
 SELECT id, name, condition_field, condition_op, condition_value, action_type, action_value, priority, enabled, created_at, updated_at
 FROM rules
 WHERE enabled = 1
@@ -34,6 +34,10 @@ ORDER BY priority DESC, created_at ASC`)
 		rules = append(rules, r)
 	}
 	return rules, rows.Err()
+}
+
+func (s *SQLiteStore) ListRules(ctx context.Context) ([]core.Rule, error) {
+	return listRules(ctx, s.db)
 }
 
 func (s *SQLiteStore) CreateRule(ctx context.Context, in *core.Rule) (core.Rule, error) {
@@ -80,48 +84,53 @@ func (s *SQLiteStore) DeleteRule(ctx context.Context, id string) error {
 }
 
 func (s *SQLiteStore) ApplyRules(ctx context.Context) (core.ApplyRulesResult, error) {
-	rules, err := s.ListRules(ctx)
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return core.ApplyRulesResult{}, err
+	}
+	defer func() { _ = conn.Close() }()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return core.ApplyRulesResult{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rules, err := listRules(ctx, tx)
 	if err != nil {
 		return core.ApplyRulesResult{}, err
 	}
 	compiled := compileRules(rules)
-	if len(compiled) == 0 {
-		return core.ApplyRulesResult{}, nil
-	}
-	if err := s.resolveRuleCategoryNames(ctx, compiled); err != nil {
-		return core.ApplyRulesResult{}, err
-	}
-	matched, updates, unknownActions, err := s.scanRuleMatches(ctx, compiled)
-	if err != nil {
-		return core.ApplyRulesResult{}, err
-	}
-	for i := range compiled {
-		if unknownActions[i] {
-			return core.ApplyRulesResult{}, fmt.Errorf("unknown rule action type: %s", compiled[i].rule.ActionType)
+	matched := 0
+	if len(compiled) != 0 {
+		if err := s.resolveRuleCategoryNames(ctx, tx, compiled); err != nil {
+			return core.ApplyRulesResult{}, err
 		}
-	}
-	if matched == 0 {
-		return core.ApplyRulesResult{}, nil
-	}
-	changed := false
-	for i := range updates {
-		if len(updates[i]) != 0 {
-			changed = true
-			break
-		}
-	}
-	if changed {
-		tx, err := s.db.BeginTx(ctx, nil)
+		var updates [][]int64
+		var unknownActions []bool
+		matched, updates, unknownActions, err = s.scanRuleMatches(ctx, conn, tx, compiled)
 		if err != nil {
 			return core.ApplyRulesResult{}, err
 		}
-		defer func() { _ = tx.Rollback() }()
-		if err := s.applyRuleUpdates(ctx, tx, compiled, updates); err != nil {
-			return core.ApplyRulesResult{}, err
+		for i := range compiled {
+			if unknownActions[i] {
+				return core.ApplyRulesResult{}, fmt.Errorf("unknown rule action type: %s", compiled[i].rule.ActionType)
+			}
 		}
-		if err := tx.Commit(); err != nil {
-			return core.ApplyRulesResult{}, err
+		changed := false
+		for i := range updates {
+			if len(updates[i]) != 0 {
+				changed = true
+				break
+			}
 		}
+		if changed {
+			if err := s.applyRuleUpdates(ctx, tx, compiled, updates); err != nil {
+				return core.ApplyRulesResult{}, err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return core.ApplyRulesResult{}, err
 	}
 	return core.ApplyRulesResult{TransactionsUpdated: matched}, nil
 }
@@ -149,7 +158,7 @@ func compileRules(rules []core.Rule) []compiledRule {
 	return compiled
 }
 
-func (s *SQLiteStore) resolveRuleCategoryNames(ctx context.Context, compiled []compiledRule) error {
+func (s *SQLiteStore) resolveRuleCategoryNames(ctx context.Context, tx *sql.Tx, compiled []compiledRule) error {
 	ids := make([]string, 0, len(compiled))
 	seen := make(map[string]struct{}, len(compiled))
 	for i := range compiled {
@@ -168,7 +177,7 @@ func (s *SQLiteStore) resolveRuleCategoryNames(ctx context.Context, compiled []c
 	}
 	names := make(map[string]sql.NullString, len(ids))
 	if len(ids) == 1 {
-		stmt, err := s.cachedStmt(ctx, "rule-category-name", 1, func(int) string {
+		stmt, err := s.txStmt(ctx, tx, "rule-category-name", 1, func(int) string {
 			return `SELECT name FROM categories WHERE id = ?`
 		})
 		if err != nil {
@@ -191,7 +200,7 @@ func (s *SQLiteStore) resolveRuleCategoryNames(ctx context.Context, compiled []c
 			for i, id := range chunk {
 				args[i] = id
 			}
-			stmt, err := s.cachedStmt(ctx, "rule-category-names", len(chunk), func(rows int) string {
+			stmt, err := s.txStmt(ctx, tx, "rule-category-names", len(chunk), func(rows int) string {
 				return `SELECT id, name FROM categories WHERE id IN (` + s.stmts.placeholderList(rows) + `)`
 			})
 			if err != nil {
@@ -369,12 +378,12 @@ func scanNativeRuleRow(stmt *sqlite3.Stmt, plan *ruleScanPlan, row *ruleTransact
 	}
 }
 
-func scanRuleMatchesNative(ctx context.Context, conn *sqlite3.Conn, compiled []compiledRule, plan *ruleScanPlan, updates [][]int64, unknownActions []bool) (int, error) {
-	stmt, _, err := conn.Prepare(plan.sql)
+func (s *SQLiteStore) scanRuleMatchesNative(ctx context.Context, conn *sqlite3.Conn, compiled []compiledRule, plan *ruleScanPlan, updates [][]int64, unknownActions []bool) (int, error) {
+	stmt, err := s.nativeStmt(conn, "rule-scan", plan.cacheKey(), func(int) string { return plan.sql })
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = stmt.Close() }()
+	defer func() { _ = stmt.Reset() }()
 
 	oldInterrupt := conn.SetInterrupt(ctx)
 	defer conn.SetInterrupt(oldInterrupt)
@@ -453,36 +462,28 @@ func scanRuleMatchesSQL(ctx context.Context, stmt *sql.Stmt, compiled []compiled
 	return matched, nil
 }
 
-func (s *SQLiteStore) scanRuleMatches(ctx context.Context, compiled []compiledRule) (matched int, updates [][]int64, unknownActions []bool, err error) {
+func (s *SQLiteStore) scanRuleMatches(ctx context.Context, conn *sql.Conn, tx *sql.Tx, compiled []compiledRule) (matched int, updates [][]int64, unknownActions []bool, err error) {
 	updates = make([][]int64, len(compiled))
 	unknownActions = make([]bool, len(compiled))
 	plan := newRuleScanPlan(compiled)
 
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return 0, nil, nil, err
-	}
 	nativeErr := conn.Raw(func(driverConn any) error {
 		rawDriverConn, ok := driverConn.(sqlitedriver.Conn)
 		if !ok {
 			return errRawSQLiteScanUnsupported
 		}
 		var err error
-		matched, err = scanRuleMatchesNative(ctx, rawDriverConn.Raw(), compiled, &plan, updates, unknownActions)
+		matched, err = s.scanRuleMatchesNative(ctx, rawDriverConn.Raw(), compiled, &plan, updates, unknownActions)
 		return err
 	})
-	connErr := conn.Close()
 	if nativeErr == nil {
-		if connErr != nil {
-			return 0, nil, nil, connErr
-		}
 		return matched, updates, unknownActions, nil
 	}
 	if !errors.Is(nativeErr, errRawSQLiteScanUnsupported) {
 		return 0, nil, nil, nativeErr
 	}
 
-	stmt, err := s.cachedStmt(ctx, "rule-scan", plan.cacheKey(), func(int) string { return plan.sql })
+	stmt, err := s.txStmt(ctx, tx, "rule-scan", plan.cacheKey(), func(int) string { return plan.sql })
 	if err != nil {
 		return 0, nil, nil, err
 	}

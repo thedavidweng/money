@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/thedavidweng/money/internal/core"
 )
@@ -999,5 +1001,81 @@ func TestContainsASCIIBytesEmbeddedNULSemantics(t *testing.T) {
 	}
 	if !containsASCIIBytes(sql.RawBytes("anything"), []byte{0, 'x'}) {
 		t.Fatal("containsASCIIBytes did not treat a leading NUL rule value as empty")
+	}
+}
+
+func TestSQLiteStoreApplyRulesScansInWriteTransaction(t *testing.T) {
+	ctx := context.Background()
+	key := []byte("0123456789abcdef0123456789abcdef")
+	path := filepath.Join(t.TempDir(), "money.db")
+	db, err := OpenEncrypted(ctx, path, key)
+	if err != nil {
+		t.Fatalf("open encrypted store: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.db.ExecContext(ctx, `
+INSERT INTO accounts (id, source_kind, name, type, current_balance_minor_units, currency, created_at, updated_at)
+VALUES ('acc_rule_race', 'manual', 'Checking', 'depository', 0, 'USD', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+	if _, err := db.db.ExecContext(ctx, `
+INSERT INTO transactions (id, account_id, source_kind, date, amount_minor_units, currency, name, category_source, created_at, updated_at)
+VALUES ('tx_rule_race', 'acc_rule_race', 'manual', '2026-01-01', -100, 'USD', 'COFFEE SHOP', 'none', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatalf("insert transaction: %v", err)
+	}
+	if _, err := db.CreateRule(ctx, &core.Rule{
+		Name: "coffee note", ConditionField: "name", ConditionOp: "contains", ConditionValue: "coffee",
+		ActionType: "set_note", ActionValue: "obsolete match", Priority: 10, Enabled: true,
+	}); err != nil {
+		t.Fatalf("create rule: %v", err)
+	}
+
+	other, err := OpenEncrypted(ctx, path, key)
+	if err != nil {
+		t.Fatalf("open second encrypted store: %v", err)
+	}
+	defer func() { _ = other.Close() }()
+	writeTx, err := other.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin external write: %v", err)
+	}
+	if _, err := writeTx.ExecContext(ctx, `UPDATE transactions SET name = 'BOOK SHOP' WHERE id = 'tx_rule_race'`); err != nil {
+		_ = writeTx.Rollback()
+		t.Fatalf("rename transaction in external write: %v", err)
+	}
+
+	type applyOutcome struct {
+		result core.ApplyRulesResult
+		err    error
+	}
+	done := make(chan applyOutcome, 1)
+	go func() {
+		result, err := db.ApplyRules(ctx)
+		done <- applyOutcome{result: result, err: err}
+	}()
+	time.Sleep(100 * time.Millisecond)
+	if err := writeTx.Commit(); err != nil {
+		t.Fatalf("commit external write: %v", err)
+	}
+
+	var outcome applyOutcome
+	select {
+	case outcome = <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("apply rules did not finish after external write committed")
+	}
+	if outcome.err != nil {
+		t.Fatalf("apply rules: %v", outcome.err)
+	}
+	if outcome.result.TransactionsUpdated != 0 {
+		t.Fatalf("transactions updated = %d, want 0", outcome.result.TransactionsUpdated)
+	}
+	var note sql.NullString
+	if err := db.db.QueryRowContext(ctx, `SELECT note FROM transactions WHERE id = 'tx_rule_race'`).Scan(&note); err != nil {
+		t.Fatalf("query note: %v", err)
+	}
+	if note.Valid {
+		t.Fatalf("note = %q, want NULL", note.String)
 	}
 }
