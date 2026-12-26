@@ -385,7 +385,7 @@ func (s *failSecondBatchSink) UpsertTransactions(ctx context.Context, transactio
 		return s.err
 	}
 	for i := range transactions {
-		if err := s.recordingSyncSink.UpsertTransaction(ctx, &transactions[i]); err != nil {
+		if err := s.UpsertTransaction(ctx, &transactions[i]); err != nil {
 			return err
 		}
 	}
