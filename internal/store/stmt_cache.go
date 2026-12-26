@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"sync"
+
+	"github.com/ncruces/go-sqlite3"
 )
 
 type stmtCacheKey struct {
@@ -23,6 +25,7 @@ type stmtCache struct {
 	sqlTexts     map[stmtCacheKey]string
 	placeholders map[int]string
 	chunkSizes   map[stmtChunkKey][]int
+	nativeStmts  map[stmtCacheKey]*sqlite3.Stmt
 }
 
 func newStmtCache() *stmtCache {
@@ -31,21 +34,52 @@ func newStmtCache() *stmtCache {
 		sqlTexts:     make(map[stmtCacheKey]string),
 		placeholders: make(map[int]string),
 		chunkSizes:   make(map[stmtChunkKey][]int),
+		nativeStmts:  make(map[stmtCacheKey]*sqlite3.Stmt),
 	}
 }
 
 func (c *stmtCache) close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	errs := make([]error, 0, len(c.stmts))
+	errs := make([]error, 0, len(c.stmts)+len(c.nativeStmts))
 	for key, stmt := range c.stmts {
 		if err := stmt.Close(); err != nil {
 			errs = append(errs, err)
 		}
 		delete(c.stmts, key)
 	}
+	for key, stmt := range c.nativeStmts {
+		if err := stmt.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		delete(c.nativeStmts, key)
+	}
 	clear(c.sqlTexts)
 	return errors.Join(errs...)
+}
+
+func (c *stmtCache) prepareNative(conn *sqlite3.Conn, kind string, rows int, build func(int) string) (*sqlite3.Stmt, error) {
+	key := stmtCacheKey{kind: kind, rows: rows}
+	c.mu.Lock()
+	stmt := c.nativeStmts[key]
+	c.mu.Unlock()
+	if stmt != nil {
+		return stmt, nil
+	}
+	text := c.sqlText(kind, rows, build)
+	prepared, _, err := conn.Prepare(text)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	if stmt = c.nativeStmts[key]; stmt != nil {
+		c.mu.Unlock()
+		_ = prepared.Close()
+		return stmt, nil
+	}
+	c.nativeStmts[key] = prepared
+	c.mu.Unlock()
+	return prepared, nil
 }
 
 func (c *stmtCache) sqlText(kind string, rows int, build func(int) string) string {
@@ -164,6 +198,10 @@ func (c *stmtCache) chunkSizeList(count, chunkSize int) []int {
 
 func (s *SQLiteStore) cachedStmt(ctx context.Context, kind string, rows int, build func(int) string) (*sql.Stmt, error) {
 	return s.stmts.prepare(ctx, s.db, kind, rows, build)
+}
+
+func (s *SQLiteStore) nativeStmt(conn *sqlite3.Conn, kind string, rows int, build func(int) string) (*sqlite3.Stmt, error) {
+	return s.stmts.prepareNative(conn, kind, rows, build)
 }
 
 func (s *SQLiteStore) txStmt(ctx context.Context, tx *sql.Tx, kind string, rows int, build func(int) string) (*sql.Stmt, error) {

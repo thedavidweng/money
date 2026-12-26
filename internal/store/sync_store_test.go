@@ -462,3 +462,78 @@ func TestSQLiteStoreBatchUpsertTransactions(t *testing.T) {
 		}
 	}
 }
+
+func TestChangedProviderTransactionsSparseFallback(t *testing.T) {
+	ctx := context.Background()
+	db, err := OpenDemo(ctx)
+	if err != nil {
+		t.Fatalf("open demo: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if err := db.StoreLinkedProviderItem(ctx, &LinkedProviderItem{
+		Institution: LinkedInstitution{ID: "inst_sparse", Name: "Sparse Bank", Provider: "plaid", ProviderInstitutionID: "ins_sparse"},
+		Item: LinkedItem{
+			ID:                     "pi_sparse",
+			Provider:               "plaid",
+			InstitutionID:          "inst_sparse",
+			ProviderExternalItemID: "item_sparse",
+			EncryptedAccessToken:   []byte("token"),
+			Status:                 "active",
+			Products:               []string{"transactions"},
+		},
+	}); err != nil {
+		t.Fatalf("store linked item: %v", err)
+	}
+	if err := db.UpsertAccount(ctx, &core.FinancialAccount{
+		ProviderItemID:           "pi_sparse",
+		ProviderAccountID:        "acc_sparse",
+		Name:                     "Sparse Checking",
+		Type:                     "depository",
+		Subtype:                  "checking",
+		CurrentBalanceMinorUnits: 50000,
+		Currency:                 "USD",
+	}); err != nil {
+		t.Fatalf("upsert account: %v", err)
+	}
+
+	transactions := make([]core.ProviderTransaction, 100)
+	for i := range transactions {
+		transactions[i] = core.ProviderTransaction{
+			ProviderItemID:        "pi_sparse",
+			ProviderTransactionID: fmt.Sprintf("tx_sparse_%03d", i),
+			ProviderAccountID:     "acc_sparse",
+			Date:                  "2026-06-01",
+			AmountMinorUnits:      int64(-(i + 1) * 100),
+			Name:                  fmt.Sprintf("Sparse transaction %d", i),
+			Currency:              "USD",
+		}
+	}
+	if err := db.UpsertTransactions(ctx, transactions); err != nil {
+		t.Fatalf("seed transactions: %v", err)
+	}
+	var accountID string
+	if err := db.db.QueryRowContext(ctx, `SELECT id FROM accounts WHERE provider_item_id = ? AND provider_account_id = ?`, "pi_sparse", "acc_sparse").Scan(&accountID); err != nil {
+		t.Fatalf("query account id: %v", err)
+	}
+	accountIDs := map[providerAccountKey]string{{"pi_sparse", "acc_sparse"}: accountID}
+
+	unchanged := []core.ProviderTransaction{transactions[99]}
+	pending, err := db.changedProviderTransactions(ctx, unchanged, accountIDs)
+	if err != nil {
+		t.Fatalf("scan unchanged sparse transaction: %v", err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("unchanged sparse transaction pending count = %d, want 0", len(pending))
+	}
+
+	modified := unchanged[0]
+	modified.AmountMinorUnits--
+	pending, err = db.changedProviderTransactions(ctx, []core.ProviderTransaction{modified}, accountIDs)
+	if err != nil {
+		t.Fatalf("scan modified sparse transaction: %v", err)
+	}
+	if len(pending) != 1 || pending[0].ProviderTransactionID != modified.ProviderTransactionID {
+		t.Fatalf("modified sparse transaction pending = %#v", pending)
+	}
+}

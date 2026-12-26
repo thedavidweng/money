@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ncruces/go-sqlite3"
+	sqlitedriver "github.com/ncruces/go-sqlite3/driver"
 	"github.com/thedavidweng/money/internal/core"
 )
 
@@ -116,9 +118,6 @@ func (s *SQLiteStore) UpsertTransactions(ctx context.Context, transactions []cor
 		if _, err := s.cachedStmt(ctx, "transaction-batch-upsert", rows, transactionBatchUpsertSQL); err != nil {
 			return err
 		}
-		if _, err := s.cachedStmt(ctx, "provider-transactions", rows, providerTransactionLookupSQL); err != nil {
-			return err
-		}
 	}
 	accountKeys := make([]providerAccountKey, 0, len(deduped))
 	seenAccounts := make(map[providerAccountKey]struct{}, len(deduped))
@@ -135,24 +134,24 @@ func (s *SQLiteStore) UpsertTransactions(ctx context.Context, transactions []cor
 			return err
 		}
 	}
+	accountIDs, err := s.existingAccountIDsForProviderAccounts(ctx, accountKeys)
+	if err != nil {
+		return err
+	}
+	interner := newArgInterner(len(deduped) * 2)
+	pending, err := s.changedProviderTransactions(ctx, deduped, accountIDs)
+	if err != nil {
+		return err
+	}
+	if len(pending) == 0 {
+		return nil
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	accountIDs, err := s.existingAccountIDsForProviderAccounts(ctx, tx, accountKeys)
-	if err != nil {
-		return err
-	}
-	interner := newArgInterner(len(deduped) * 2)
-	pending, err := s.changedProviderTransactions(ctx, tx, deduped, accountIDs, interner)
-	if err != nil {
-		return err
-	}
-	if len(pending) == 0 {
-		return tx.Rollback()
-	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	const chunkSize = 250
 	args := make([]any, 0, min(len(pending), chunkSize)*18)
@@ -256,61 +255,191 @@ func rawNullableStringEqual(value sql.RawBytes, valid bool, target string) bool 
 	return value != nil && bytes.Equal(value, []byte(target))
 }
 
-func scanExistingProviderTransactionRow(rows *sql.Rows, row *existingProviderTransactionRow) error {
-	return rows.Scan(&row.ord, &row.accountID, &row.providerAccountID, &row.date, &row.authorizedDate,
-		&row.amountMinorUnits, &row.currency, &row.name, &row.merchantName, &row.categoryName, &row.categorySource,
-		&row.providerCategory, &row.providerSubcategory, &row.pending, &row.removed)
+func scanNativeProviderTransactionColumns(stmt *sqlite3.Stmt, row *existingProviderTransactionRow) {
+	row.accountID = sql.RawBytes(stmt.ColumnRawText(1))
+	row.providerAccountID = sql.RawBytes(stmt.ColumnRawText(2))
+	row.date = sql.RawBytes(stmt.ColumnRawText(3))
+	row.authorizedDate = sql.RawBytes(stmt.ColumnRawText(4))
+	if stmt.ColumnType(5) != sqlite3.NULL {
+		row.amountMinorUnits = sql.NullInt64{Int64: stmt.ColumnInt64(5), Valid: true}
+	}
+	row.currency = sql.RawBytes(stmt.ColumnRawText(6))
+	row.name = sql.RawBytes(stmt.ColumnRawText(7))
+	row.merchantName = sql.RawBytes(stmt.ColumnRawText(8))
+	row.categoryName = sql.RawBytes(stmt.ColumnRawText(9))
+	row.categorySource = sql.RawBytes(stmt.ColumnRawText(10))
+	row.providerCategory = sql.RawBytes(stmt.ColumnRawText(11))
+	row.providerSubcategory = sql.RawBytes(stmt.ColumnRawText(12))
+	if stmt.ColumnType(13) != sqlite3.NULL {
+		row.pending = sql.NullInt64{Int64: stmt.ColumnInt64(13), Valid: true}
+	}
+	if stmt.ColumnType(14) != sqlite3.NULL {
+		row.removed = sql.NullInt64{Int64: stmt.ColumnInt64(14), Valid: true}
+	}
 }
 
-func (s *SQLiteStore) changedProviderTransactions(ctx context.Context, tx *sql.Tx, transactions []core.ProviderTransaction, accountIDs map[providerAccountKey]string, interner *argInterner) ([]core.ProviderTransaction, error) {
-	pending := make([]core.ProviderTransaction, 0, len(transactions))
-	const chunkSize = 250
-	for start := 0; start < len(transactions); start += chunkSize {
-		end := min(start+chunkSize, len(transactions))
-		chunk := transactions[start:end]
-		args := make([]any, 0, len(chunk)*2)
-		for i := range chunk {
-			args = append(args, interner.stringArg(chunk[i].ProviderItemID), interner.stringArg(chunk[i].ProviderTransactionID))
+func scanNativeProviderTransactionRow(stmt *sqlite3.Stmt, row *existingProviderTransactionRow) {
+	row.ord = stmt.ColumnInt(0)
+	scanNativeProviderTransactionColumns(stmt, row)
+}
+
+func providerTransactionItemScanSQL() string {
+	return `SELECT provider_transaction_id, account_id, provider_account_id, date, authorized_date,
+       amount_minor_units, currency, name, merchant_name, category_name, category_source,
+       provider_category, provider_subcategory, pending, removed
+FROM transactions
+WHERE provider_item_id = ?`
+}
+
+func scanNativeProviderItemRow(stmt *sqlite3.Stmt, row *existingProviderTransactionRow) {
+	scanNativeProviderTransactionColumns(stmt, row)
+}
+
+func (s *SQLiteStore) changedProviderTransactions(ctx context.Context, transactions []core.ProviderTransaction, accountIDs map[providerAccountKey]string) ([]core.ProviderTransaction, error) {
+	changed := make([]bool, len(transactions))
+	for i := range changed {
+		changed[i] = true
+	}
+	positionsByItem := make(map[string]map[string]int, len(transactions))
+	indexesByItem := make(map[string][]int, len(transactions))
+	itemOrder := make([]string, 0, len(transactions))
+	for i := range transactions {
+		itemID := transactions[i].ProviderItemID
+		positions := positionsByItem[itemID]
+		if positions == nil {
+			positions = make(map[string]int, len(transactions))
+			positionsByItem[itemID] = positions
+			itemOrder = append(itemOrder, itemID)
 		}
-		stmt, err := s.txStmt(ctx, tx, "provider-transactions", len(chunk), providerTransactionLookupSQL)
-		if err != nil {
-			return nil, err
+		positions[transactions[i].ProviderTransactionID] = i
+		indexesByItem[itemID] = append(indexesByItem[itemID], i)
+	}
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	scanErr := conn.Raw(func(driverConn any) error {
+		rawDriverConn, ok := driverConn.(sqlitedriver.Conn)
+		if !ok {
+			return errRawSQLiteScanUnsupported
 		}
-		rows, err := stmt.QueryContext(ctx, args...)
+		rawConn := rawDriverConn.Raw()
+		oldInterrupt := rawConn.SetInterrupt(ctx)
+		defer rawConn.SetInterrupt(oldInterrupt)
+
+		scanPointLookup := func(indexes []int) error {
+			const chunkSize = 250
+			for start := 0; start < len(indexes); start += chunkSize {
+				end := min(start+chunkSize, len(indexes))
+				chunk := indexes[start:end]
+				stmt, err := s.nativeStmt(rawConn, "provider-transactions", len(chunk), providerTransactionLookupSQL)
+				if err != nil {
+					return err
+				}
+				if err := stmt.Reset(); err != nil {
+					return err
+				}
+				param := 1
+				for _, index := range chunk {
+					transaction := &transactions[index]
+					if err := stmt.BindText(param, transaction.ProviderItemID); err != nil {
+						return err
+					}
+					param++
+					if err := stmt.BindText(param, transaction.ProviderTransactionID); err != nil {
+						return err
+					}
+					param++
+				}
+				var row existingProviderTransactionRow
+				for stmt.Step() {
+					row = existingProviderTransactionRow{}
+					scanNativeProviderTransactionRow(stmt, &row)
+					if row.ord < 0 || row.ord >= len(chunk) {
+						return fmt.Errorf("provider transaction lookup returned invalid ordinal %d", row.ord)
+					}
+					index := chunk[row.ord]
+					transaction := &transactions[index]
+					accountID := accountIDs[providerAccountKey{transaction.ProviderItemID, transaction.ProviderAccountID}]
+					if row.unchanged(transaction, accountID) {
+						changed[index] = false
+					}
+				}
+				if err := stmt.Err(); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+
+		itemScanStmt, err := s.nativeStmt(rawConn, "provider-item-scan", 0, func(int) string { return providerTransactionItemScanSQL() })
 		if err != nil {
-			_ = stmt.Close()
-			return nil, err
+			return err
 		}
 		var row existingProviderTransactionRow
-		for rows.Next() {
-			row = existingProviderTransactionRow{}
-			if err := scanExistingProviderTransactionRow(rows, &row); err != nil {
-				_ = rows.Close()
-				_ = stmt.Close()
-				return nil, err
+		for _, itemID := range itemOrder {
+			positions := positionsByItem[itemID]
+			if err := itemScanStmt.Reset(); err != nil {
+				return err
 			}
-			if row.ord < 0 || row.ord >= len(chunk) {
-				_ = rows.Close()
-				_ = stmt.Close()
-				return nil, fmt.Errorf("provider transaction lookup returned invalid ordinal %d", row.ord)
+			if err := itemScanStmt.BindText(1, itemID); err != nil {
+				return err
 			}
-			transaction := &chunk[row.ord]
-			accountID := accountIDs[providerAccountKey{transaction.ProviderItemID, transaction.ProviderAccountID}]
-			if !row.unchanged(transaction, accountID) {
-				pending = append(pending, *transaction)
+			scanLimit := max(64, len(positions)+len(positions)/4)
+			scanned := 0
+			found := 0
+			unchangedIndexes := make([]int, 0, len(positions))
+			aborted := false
+			for itemScanStmt.Step() {
+				scanned++
+				if scanned > scanLimit {
+					aborted = true
+					break
+				}
+				transactionID := itemScanStmt.ColumnRawText(0)
+				index, ok := positions[string(transactionID)]
+				if !ok {
+					continue
+				}
+				found++
+				row = existingProviderTransactionRow{}
+				scanNativeProviderItemRow(itemScanStmt, &row)
+				transaction := &transactions[index]
+				accountID := accountIDs[providerAccountKey{transaction.ProviderItemID, transaction.ProviderAccountID}]
+				if row.unchanged(transaction, accountID) {
+					unchangedIndexes = append(unchangedIndexes, index)
+				}
+				if found == len(positions) {
+					break
+				}
+			}
+			if err := itemScanStmt.Err(); err != nil {
+				return err
+			}
+			if aborted {
+				if err := scanPointLookup(indexesByItem[itemID]); err != nil {
+					return err
+				}
+				continue
+			}
+			for _, index := range unchangedIndexes {
+				changed[index] = false
 			}
 		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			_ = stmt.Close()
-			return nil, err
-		}
-		if err := rows.Close(); err != nil {
-			_ = stmt.Close()
-			return nil, err
-		}
-		if err := stmt.Close(); err != nil {
-			return nil, err
+		return nil
+	})
+	connErr := conn.Close()
+	if scanErr != nil {
+		return nil, scanErr
+	}
+	if connErr != nil {
+		return nil, connErr
+	}
+	pending := make([]core.ProviderTransaction, 0, len(transactions))
+	for i, isChanged := range changed {
+		if isChanged {
+			pending = append(pending, transactions[i])
 		}
 	}
 	return pending, nil
@@ -356,7 +485,7 @@ func dedupeProviderTransactions(transactions []core.ProviderTransaction) []core.
 	return deduped
 }
 
-func (s *SQLiteStore) existingAccountIDsForProviderAccounts(ctx context.Context, exec *sql.Tx, keys []providerAccountKey) (map[providerAccountKey]string, error) {
+func (s *SQLiteStore) existingAccountIDsForProviderAccounts(ctx context.Context, keys []providerAccountKey) (map[providerAccountKey]string, error) {
 	accountIDs := make(map[providerAccountKey]string, len(keys))
 	const chunkSize = 150
 	for start := 0; start < len(keys); start += chunkSize {
@@ -366,13 +495,12 @@ func (s *SQLiteStore) existingAccountIDsForProviderAccounts(ctx context.Context,
 		for _, key := range chunk {
 			args = append(args, key.providerItemID, key.providerAccountID)
 		}
-		stmt, err := s.txStmt(ctx, exec, "accounts", len(chunk), accountLookupSQL)
+		stmt, err := s.cachedStmt(ctx, "accounts", len(chunk), accountLookupSQL)
 		if err != nil {
 			return nil, err
 		}
 		rows, err := stmt.QueryContext(ctx, args...)
 		if err != nil {
-			_ = stmt.Close()
 			return nil, err
 		}
 		for rows.Next() {
@@ -380,21 +508,15 @@ func (s *SQLiteStore) existingAccountIDsForProviderAccounts(ctx context.Context,
 			var id string
 			if err := rows.Scan(&key.providerItemID, &key.providerAccountID, &id); err != nil {
 				_ = rows.Close()
-				_ = stmt.Close()
 				return nil, err
 			}
 			accountIDs[key] = id
 		}
 		if err := rows.Err(); err != nil {
 			_ = rows.Close()
-			_ = stmt.Close()
 			return nil, err
 		}
 		if err := rows.Close(); err != nil {
-			_ = stmt.Close()
-			return nil, err
-		}
-		if err := stmt.Close(); err != nil {
 			return nil, err
 		}
 	}
