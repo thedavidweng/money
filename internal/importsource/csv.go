@@ -24,6 +24,7 @@ func (c *CSVImporter) Name() string {
 func (c *CSVImporter) Import(ctx context.Context, store ImportStore, batchID string, r io.Reader) (Result, error) {
 	reader := csv.NewReader(r)
 	reader.TrimLeadingSpace = true
+	reader.ReuseRecord = true
 
 	headerRow, err := reader.Read()
 	if err == io.EOF {
@@ -46,79 +47,76 @@ func (c *CSVImporter) Import(ctx context.Context, store ImportStore, batchID str
 		accountName: columnIndex(colIndex, "account_name"),
 	}
 
-	records, err := parseCSVRecords(reader, columns)
-	if err != nil {
-		return Result{}, ImportError{Code: "INVALID_CSV", Message: err.Error()}
-	}
-	if len(records) == 0 {
-		return Result{}, ImportError{Code: "EMPTY_CSV", Message: "CSV has no data rows"}
-	}
-
+	missingColumn := ""
 	for _, col := range []string{"date", "amount", "name", "currency"} {
 		if _, ok := colIndex[col]; !ok {
-			return Result{}, ImportError{Code: "MISSING_COLUMN", Message: fmt.Sprintf("required column %q not found", col)}
+			missingColumn = col
+			break
 		}
+	}
+	if missingColumn != "" {
+		hasRows, scanErr := scanCSVRows(reader)
+		if scanErr != nil {
+			return Result{}, ImportError{Code: "INVALID_CSV", Message: scanErr.Error()}
+		}
+		if !hasRows {
+			return Result{}, ImportError{Code: "EMPTY_CSV", Message: "CSV has no data rows"}
+		}
+		return Result{}, ImportError{Code: "MISSING_COLUMN", Message: fmt.Sprintf("required column %q not found", missingColumn)}
 	}
 
 	var result Result
-	accountsByName := make(map[string]core.Account)
+	accountIDsByName := make(map[string]string)
 	source := importProvenance("csv", batchID)
-	batchStore, useBatchStore := store.(BatchImportStore)
-	txs := make([]core.Transaction, 0, importStoreBatchSize)
-	rowHashes := make([]string, 0, importStoreBatchSize)
-	chunkFirstRow := 0
+	writer := newTxBatchWriter(ctx, store, &result, csvTxBatchWriter)
+	hasher := newRowHasher()
+	rowNumber := 1
+	hasRows := false
 
-	recordOutcome := func(txID string, inserted bool, possibleDuplicates []string) {
-		if !inserted {
-			result.DuplicatesSkipped++
-			return
+	for {
+		row, readErr := reader.Read()
+		if readErr == io.EOF {
+			break
 		}
-		result.TransactionsImported++
-		if len(possibleDuplicates) > 0 {
-			result.PossibleDuplicates = append(result.PossibleDuplicates, txID)
+		if readErr != nil {
+			return result, ImportError{Code: "INVALID_CSV", Message: readErr.Error()}
 		}
-	}
+		rowNumber++
+		if len(row) == 0 {
+			continue
+		}
+		hasRows = true
 
-	flush := func() error {
-		if len(txs) == 0 {
-			return nil
-		}
-		inserted, possibleDuplicates, err := upsertImportedTransactionBatch(ctx, batchStore, txs, rowHashes)
-		if err != nil {
-			return fmt.Errorf("upsert transaction row %d: %w", chunkFirstRow, err)
-		}
-		for i, wasInserted := range inserted {
-			recordOutcome(txs[i].ID, wasInserted, possibleDuplicates[i])
-		}
-		txs = txs[:0]
-		rowHashes = rowHashes[:0]
-		return nil
-	}
-
-	for _, record := range records {
-		if !record.amountValid {
+		amountMinor, amountErr := parseCSVAmount(cellAt(row, columns.amount))
+		if amountErr != nil {
 			result.DuplicatesSkipped++
 			continue
 		}
 
-		acc, ok := accountsByName[record.accountName]
+		accountName := cellAt(row, columns.accountName)
+		if accountName == "" {
+			accountName = "CSV Import"
+		}
+		currency := cellAt(row, columns.currency)
+		accountID, ok := accountIDsByName[accountName]
 		if !ok {
 			accID, err := core.NewLocalID("acc_")
 			if err != nil {
 				return result, err
 			}
-			acc = core.Account{
+			newAcc := core.Account{
 				ID:                       accID,
-				Name:                     record.accountName,
+				Name:                     accountName,
 				Type:                     "other_asset",
 				CurrentBalanceMinorUnits: 0,
-				Currency:                 record.currency,
+				Currency:                 currency,
 				Source:                   source,
 			}
-			if err := store.UpsertImportedAccount(ctx, &acc); err != nil {
-				return result, fmt.Errorf("upsert account %q: %w", record.accountName, err)
+			if err := store.UpsertImportedAccount(ctx, &newAcc); err != nil {
+				return result, fmt.Errorf("upsert account %q: %w", accountName, err)
 			}
-			accountsByName[record.accountName] = acc
+			accountIDsByName[accountName] = newAcc.ID
+			accountID = newAcc.ID
 			result.AccountsImported++
 		}
 
@@ -126,37 +124,30 @@ func (c *CSVImporter) Import(ctx context.Context, store ImportStore, batchID str
 		if err != nil {
 			return result, err
 		}
-		if len(txs) == 0 {
-			chunkFirstRow = record.rowNumber
-		}
 		tx := core.Transaction{
 			ID:               txID,
-			AccountID:        acc.ID,
-			Date:             record.date,
-			AmountMinorUnits: record.amountMinor,
-			Currency:         record.currency,
-			Name:             record.name,
+			AccountID:        accountID,
+			Date:             cellAt(row, columns.date),
+			AmountMinorUnits: amountMinor,
+			Currency:         currency,
+			Name:             cellAt(row, columns.name),
 			CategorySource:   "none",
 			Source:           source,
 		}
-		if !useBatchStore {
-			inserted, possibleDuplicates, err := store.UpsertImportedTransaction(ctx, &tx, record.rowHash)
-			if err != nil {
-				return result, fmt.Errorf("upsert transaction row %d: %w", record.rowNumber, err)
-			}
-			recordOutcome(tx.ID, inserted, possibleDuplicates)
-			continue
-		}
-		txs = append(txs, tx)
-		rowHashes = append(rowHashes, record.rowHash)
-		if len(txs) == importStoreBatchSize {
-			if err := flush(); err != nil {
+		rowHash := hasher.csvRow(row)
+		if writer.useBatchStore() {
+			if err := writer.addBatch(&tx, rowHash, rowNumber); err != nil {
 				return result, err
 			}
+		} else if err := writer.addSingular(tx, rowHash, rowNumber); err != nil {
+			return result, err
 		}
 	}
-	if err := flush(); err != nil {
+	if err := writer.flush(); err != nil {
 		return result, err
+	}
+	if !hasRows {
+		return Result{}, ImportError{Code: "EMPTY_CSV", Message: "CSV has no data rows"}
 	}
 
 	return result, nil
@@ -170,52 +161,20 @@ type csvColumns struct {
 	accountName int
 }
 
-type csvParsedRecord struct {
-	rowNumber   int
-	date        string
-	amountMinor int64
-	amountValid bool
-	name        string
-	currency    string
-	accountName string
-	rowHash     string
-}
-
-func parseCSVRecords(reader *csv.Reader, columns csvColumns) ([]csvParsedRecord, error) {
-	hasher := newRowHasher()
-	amountParser := csvAmountParser{}
-	records := make([]csvParsedRecord, 0, 1024)
-	rowNumber := 1
+func scanCSVRows(reader *csv.Reader) (bool, error) {
+	hasRows := false
 	for {
 		row, err := reader.Read()
 		if err == io.EOF {
-			break
+			return hasRows, nil
 		}
 		if err != nil {
-			return nil, err
+			return false, err
 		}
-		rowNumber++
-		if len(row) == 0 {
-			continue
+		if len(row) > 0 {
+			hasRows = true
 		}
-
-		accountName := cellAt(row, columns.accountName)
-		if accountName == "" {
-			accountName = "CSV Import"
-		}
-		amountMinor, amountErr := amountParser.parse(cellAt(row, columns.amount))
-		records = append(records, csvParsedRecord{
-			rowNumber:   rowNumber,
-			date:        cellAt(row, columns.date),
-			amountMinor: amountMinor,
-			amountValid: amountErr == nil,
-			name:        cellAt(row, columns.name),
-			currency:    cellAt(row, columns.currency),
-			accountName: accountName,
-			rowHash:     hasher.csvRow(row),
-		})
 	}
-	return records, nil
 }
 
 func columnIndex(colIndex map[string]int, col string) int {
@@ -243,32 +202,117 @@ func cellAt(row []string, idx int) string {
 	return strings.TrimSpace(row[idx])
 }
 
-type csvAmountParser struct {
-	b strings.Builder
-}
-
-func (p *csvAmountParser) parse(amount string) (int64, error) {
+func parseCSVAmount(amount string) (int64, error) {
 	amount = strings.TrimSpace(amount)
 	if amount == "" {
 		return 0, fmt.Errorf("amount is empty")
 	}
-	p.b.Reset()
-	p.b.Grow(len(amount))
+	if strings.ContainsAny(amount, "eE") {
+		return parseExponentCSVAmount(amount)
+	}
+	minor, ok := scanFixedPointAmount(amount)
+	if !ok {
+		return 0, fmt.Errorf("invalid amount %q", amount)
+	}
+	return minor, nil
+}
+
+func scanFixedPointAmount(amount string) (int64, bool) {
+	var whole uint64
+	var fractionCents uint64
+	var roundDigit uint64
+	fractionDigits := 0
+	negative := false
+	signDone := false
+	digitSeen := false
+	decimalSeen := false
+
+	for i := 0; i < len(amount); {
+		c := amount[i]
+		switch {
+		case c >= '0' && c <= '9':
+			digitSeen = true
+			signDone = true
+			if decimalSeen {
+				fractionDigits++
+				digit := uint64(c - '0')
+				switch fractionDigits {
+				case 1:
+					fractionCents += digit * 10
+				case 2:
+					fractionCents += digit
+				case 3:
+					roundDigit = digit
+				}
+			} else {
+				digit := uint64(c - '0')
+				const maxWholeDollars = uint64(math.MaxInt64 / 100)
+				if whole > (maxWholeDollars-digit)/10 {
+					return 0, false
+				}
+				whole = whole*10 + digit
+			}
+			i++
+		case c == '.':
+			if decimalSeen {
+				return 0, false
+			}
+			decimalSeen = true
+			signDone = true
+			i++
+		case c == '+' || c == '-':
+			if signDone {
+				return 0, false
+			}
+			signDone = true
+			negative = c == '-'
+			i++
+		case c == ',' || c == '$':
+			i++
+		case c == 0xc2 && i+1 < len(amount) && amount[i+1] == 0xa3:
+			i += 2
+		case c == 0xe2 && i+2 < len(amount) && amount[i+1] == 0x82 && amount[i+2] == 0xac:
+			i += 3
+		default:
+			return 0, false
+		}
+	}
+	if !digitSeen {
+		return 0, false
+	}
+	cents := whole*100 + fractionCents
+	if roundDigit >= 5 {
+		cents++
+	}
+	limit := uint64(math.MaxInt64)
+	if negative {
+		limit++
+	}
+	if cents > limit {
+		return 0, false
+	}
+	if negative {
+		if cents == uint64(math.MaxInt64)+1 {
+			return math.MinInt64, true
+		}
+		return -int64(cents), true
+	}
+	return int64(cents), true
+}
+
+func parseExponentCSVAmount(amount string) (int64, error) {
+	var cleaned strings.Builder
+	cleaned.Grow(len(amount))
 	for _, r := range amount {
 		switch r {
 		case ',', '$', '£', '€':
 		default:
-			p.b.WriteRune(r)
+			cleaned.WriteRune(r)
 		}
 	}
-	f, err := strconv.ParseFloat(p.b.String(), 64)
+	f, err := strconv.ParseFloat(cleaned.String(), 64)
 	if err != nil {
 		return 0, fmt.Errorf("invalid amount %q", amount)
 	}
 	return int64(math.Round(f * 100)), nil
-}
-
-func parseCSVAmount(amount string) (int64, error) {
-	parser := csvAmountParser{}
-	return parser.parse(amount)
 }
