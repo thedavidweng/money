@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.6.1](https://github.com/thedavidweng/money/compare/v0.6.0...v0.6.1) (2026-12-26)
+
+
+### Performance
+
+* optimize store batching and rule evaluation ([#101](https://github.com/thedavidweng/money/issues/101)) ([ede2c10](https://github.com/thedavidweng/money/commit/ede2c1055f189f793b34ea77a456be393f749fb1))
+
 ## [0.6.0](https://github.com/thedavidweng/money/compare/v0.5.0...v0.6.0) (2026-12-21)
 
 
