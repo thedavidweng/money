@@ -540,9 +540,13 @@ func (c *SnapTradeClient) doJSON(ctx context.Context, method, path string, extra
 			}
 			return nil
 		}
-		decodeErr := json.NewDecoder(resp.Body).Decode(out)
+		decoder := json.NewDecoder(resp.Body)
+		decodeErr := decoder.Decode(out)
+		if decodeErr == nil {
+			decodeErr = validateSnapTradeJSONEnd(decoder, resp.Body)
+		}
 		_ = resp.Body.Close()
-		if decodeErr != nil && decodeErr != io.EOF {
+		if decodeErr != nil {
 			return fmt.Errorf("decode snaptrade response for %s: %w", path, decodeErr)
 		}
 		return nil
@@ -561,6 +565,19 @@ func (e redactedSnapTradeNetworkError) Unwrap() error { return e.err }
 func (e redactedSnapTradeNetworkError) Timeout() bool {
 	var netErr net.Error
 	return errors.As(e.err, &netErr) && netErr.Timeout()
+}
+
+func validateSnapTradeJSONEnd(decoder *json.Decoder, body io.Reader) error {
+	for _, reader := range []io.Reader{decoder.Buffered(), body} {
+		trailing, err := io.ReadAll(reader)
+		if err != nil {
+			return err
+		}
+		if len(bytes.TrimSpace(trailing)) != 0 {
+			return errors.New("unexpected data after JSON response")
+		}
+	}
+	return nil
 }
 
 func redactSnapTradeSecrets(text string, secrets ...string) string {

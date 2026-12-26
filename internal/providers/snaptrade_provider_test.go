@@ -489,6 +489,34 @@ func TestSnapTradeClientEscapesStaticQueryParameters(t *testing.T) {
 	}
 }
 
+func TestSnapTradeClientRejectsTrailingJSON(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantErr bool
+	}{
+		{"whitespace", "{\"results\":[]} \n\t", false},
+		{"whitespace only", " \n\t", true},
+		{"trailing value", "{\"results\":[]} {}", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			client, err := NewSnapTradeClient(&SnapTradeClientConfig{ClientID: "cid", ConsumerKey: "key", BaseURL: server.URL, HTTPClient: server.Client()})
+			if err != nil {
+				t.Fatalf("new client: %v", err)
+			}
+			_, err = client.ListAccounts(context.Background())
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error = %v, want error %t", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestSnapTradeErrorsRedactUserSecret(t *testing.T) {
 	secret := "secret/with+space"
 	var requestSignature string
