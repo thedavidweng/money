@@ -197,9 +197,77 @@ func ptrNullableString(value *string) sql.NullString {
 	return sql.NullString{String: *value, Valid: true}
 }
 
+func nullStringValue(value sql.NullString) any {
+	if !value.Valid {
+		return nil
+	}
+	return value.String
+}
+
 func boolInt(value bool) int {
 	if value {
 		return 1
 	}
 	return 0
+}
+
+type argInterner struct {
+	strings map[string]any
+	ints    map[int64]any
+}
+
+func newArgInterner(size int) *argInterner {
+	return &argInterner{
+		strings: make(map[string]any, size),
+		ints:    make(map[int64]any, size),
+	}
+}
+
+func (interner *argInterner) stringArg(value string) any {
+	if interner == nil {
+		return value
+	}
+	if arg, ok := interner.strings[value]; ok {
+		return arg
+	}
+	arg := any(value)
+	interner.strings[value] = arg
+	return arg
+}
+
+func (interner *argInterner) int64Arg(value int64) any {
+	if interner == nil {
+		return value
+	}
+	if arg, ok := interner.ints[value]; ok {
+		return arg
+	}
+	arg := any(value)
+	interner.ints[value] = arg
+	return arg
+}
+
+func (interner *argInterner) intArg(value int) any {
+	return interner.int64Arg(int64(value))
+}
+
+func (interner *argInterner) nullStringValue(value string) any {
+	if value == "" {
+		return nil
+	}
+	return interner.stringArg(value)
+}
+
+func (interner *argInterner) nullStringPtrValue(value *string) any {
+	if value == nil || *value == "" {
+		return nil
+	}
+	return interner.stringArg(*value)
+}
+
+func (interner *argInterner) stringPtrValue(value *string) any {
+	if value == nil {
+		return nil
+	}
+	return interner.stringArg(*value)
 }

@@ -115,13 +115,21 @@ func SignedManualBalance(accountType string, unsignedMinorUnits int64) (signedMi
 	}
 }
 
+var lowerBase32 = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
+
 func NewLocalID(prefix string) (string, error) {
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", err
 	}
-	suffix := strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw[:]))
-	return prefix + suffix, nil
+	encodedLen := lowerBase32.EncodedLen(len(raw))
+	if len(prefix)+encodedLen <= 64 {
+		var buf [64]byte
+		copy(buf[:], prefix)
+		lowerBase32.Encode(buf[len(prefix):], raw[:])
+		return string(buf[:len(prefix)+encodedLen]), nil
+	}
+	return prefix + lowerBase32.EncodeToString(raw[:]), nil
 }
 
 func onlyDigits(value string) bool {
