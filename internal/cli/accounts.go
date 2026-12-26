@@ -128,9 +128,7 @@ func newCreateManualCommand(ctx context.Context, state *runtimeState, stdout io.
 	}
 	cmd.Flags().StringVar(&name, "name", "", "account name")
 	cmd.Flags().StringVar(&accountType, "type", "", "account type")
-	_ = cmd.RegisterFlagCompletionFunc("type", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		return []string{"depository", "credit", "investment", "loan", "property", "vehicle", "other_asset", "other_liability"}, cobra.ShellCompDirectiveNoFileComp
-	})
+	registerStaticFlagCompletion(cmd, "type", "depository", "credit", "investment", "loan", "property", "vehicle", "other_asset", "other_liability")
 	cmd.Flags().StringVar(&subtype, "subtype", "", "account subtype")
 	cmd.Flags().StringVar(&balance, "balance", "", "unsigned balance")
 	cmd.Flags().StringVar(&currency, "currency", "USD", "currency")

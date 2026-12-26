@@ -107,9 +107,7 @@ func newBudgetsCreateCommand(ctx context.Context, state *runtimeState, stdout io
 	cmd.Flags().StringVar(&name, "name", "", "budget name")
 	cmd.Flags().StringVar(&currency, "currency", "USD", "budget currency")
 	cmd.Flags().StringVar(&period, "period", "monthly", "budget period: monthly or yearly")
-	_ = cmd.RegisterFlagCompletionFunc("period", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		return []string{"monthly", "yearly"}, cobra.ShellCompDirectiveNoFileComp
-	})
+	registerStaticFlagCompletion(cmd, "period", "monthly", "yearly")
 	cmd.Flags().StringVar(&startDate, "start-date", "", "budget start date (YYYY-MM-DD)")
 	cmd.Flags().StringVar(&endDate, "end-date", "", "budget end date (YYYY-MM-DD)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "show write plan without saving")

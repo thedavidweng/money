@@ -90,9 +90,7 @@ func newTransactionsListCommand(ctx context.Context, state *runtimeState, stdout
 		},
 	}
 	cmd.Flags().StringVar(&removedMode, "removed", string(store.RemovedExclude), "removed transaction mode: exclude, include, or only")
-	_ = cmd.RegisterFlagCompletionFunc("removed", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		return []string{"exclude", "include", "only"}, cobra.ShellCompDirectiveNoFileComp
-	})
+	registerStaticFlagCompletion(cmd, "removed", "exclude", "include", "only")
 	cmd.Flags().StringVar(&accountID, "account", "", "filter by account id")
 	cmd.Flags().StringVar(&categoryID, "category", "", "filter by category id")
 	cmd.Flags().StringVar(&merchant, "merchant", "", "filter by merchant or transaction name")
@@ -100,17 +98,11 @@ func newTransactionsListCommand(ctx context.Context, state *runtimeState, stdout
 	cmd.Flags().StringVar(&dateFrom, "date-from", "", "filter by inclusive start date")
 	cmd.Flags().StringVar(&dateTo, "date-to", "", "filter by inclusive end date")
 	cmd.Flags().StringVar(&needsReview, "needs-review", "", "filter by review state: true or false")
-	_ = cmd.RegisterFlagCompletionFunc("needs-review", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		return []string{"true", "false"}, cobra.ShellCompDirectiveNoFileComp
-	})
+	registerStaticFlagCompletion(cmd, "needs-review", "true", "false")
 	cmd.Flags().StringVar(&pending, "pending", "", "filter by pending state: true or false")
-	_ = cmd.RegisterFlagCompletionFunc("pending", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		return []string{"true", "false"}, cobra.ShellCompDirectiveNoFileComp
-	})
+	registerStaticFlagCompletion(cmd, "pending", "true", "false")
 	cmd.Flags().StringVar(&recurring, "recurring", "", "filter by recurring state: true or false")
-	_ = cmd.RegisterFlagCompletionFunc("recurring", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		return []string{"true", "false"}, cobra.ShellCompDirectiveNoFileComp
-	})
+	registerStaticFlagCompletion(cmd, "recurring", "true", "false")
 	cmd.Flags().IntVar(&limit, "limit", 50, "maximum transactions to return")
 	cmd.Flags().IntVar(&offset, "offset", 0, "transactions to skip")
 	cmd.Flags().BoolVar(&verbose, "verbose", false, "show local IDs, source provenance, notes, tags, and provider categories")

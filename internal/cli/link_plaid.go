@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -107,9 +106,7 @@ func newLinkCommand(ctx context.Context, state *runtimeState, stdout io.Writer) 
 		},
 	}
 	cmd.Flags().StringVar(&providerName, "provider", "plaid", "provider to use")
-	_ = cmd.RegisterFlagCompletionFunc("provider", func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-		return []string{"plaid", "bridge", "snaptrade"}, cobra.ShellCompDirectiveNoFileComp
-	})
+	registerStaticFlagCompletion(cmd, "provider", "plaid", "bridge", "snaptrade")
 	cmd.Flags().StringVar(&institutionID, "institution-id", "", "provider institution id from search results")
 	cmd.Flags().BoolVar(&noOpen, "no-open", false, "print the Link URL without opening a browser")
 	cmd.Flags().StringVar(&additionalConsentedProducts, "additional-consented-products", "", "comma-separated Plaid products to collect consent for without initializing")
@@ -155,16 +152,7 @@ func runPlaidLinkFlow(ctx context.Context, state *runtimeState, provider provide
 		_, _ = fmt.Fprintf(state.stderr, "Plaid Link URL: %s\n", server.LinkURL())
 	}
 	if !opts.NoOpen && !state.json {
-		if state.stdin == nil {
-			return fmt.Errorf("stdin is required before opening a browser")
-		}
-		if state.stderr != nil {
-			_, _ = fmt.Fprintln(state.stderr, "Press Enter to open the browser.")
-		}
-		if _, err := bufio.NewReader(state.stdin).ReadString('\n'); err != nil {
-			return err
-		}
-		if err := openBrowser(server.LinkURL()); err != nil {
+		if err := promptOpenBrowser(state.stdin, state.stderr, server.LinkURL()); err != nil {
 			return err
 		}
 	}

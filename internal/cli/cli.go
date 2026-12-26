@@ -154,61 +154,7 @@ link financial institutions and sync transactions locally.
 	demoCmd.GroupID = "start"
 	root.AddCommand(demoCmd)
 
-	accountsCmd := newAccountsCommand(ctx, state, stdout)
-	accountsCmd.GroupID = "data"
-	root.AddCommand(accountsCmd)
-
-	transactionsCmd := newTransactionsCommand(ctx, state, stdout)
-	transactionsCmd.GroupID = "data"
-	root.AddCommand(transactionsCmd)
-
-	categoriesCmd := newCategoriesCommand(ctx, state, stdout)
-	categoriesCmd.GroupID = "data"
-	root.AddCommand(categoriesCmd)
-
-	tagsCmd := newTagsCommand(ctx, state, stdout)
-	tagsCmd.GroupID = "data"
-	root.AddCommand(tagsCmd)
-
-	recurringCmd := newRecurringCommand(ctx, state, stdout)
-	recurringCmd.GroupID = "data"
-	root.AddCommand(recurringCmd)
-
-	itemsCmd := newItemsCommand(ctx, state, stdout)
-	itemsCmd.GroupID = "data"
-	root.AddCommand(itemsCmd)
-
-	investmentsCmd := newInvestmentsCommand(ctx, state, stdout)
-	investmentsCmd.GroupID = "data"
-	root.AddCommand(investmentsCmd)
-
-	liabilitiesCmd := newLiabilitiesCommand(ctx, state, stdout)
-	liabilitiesCmd.GroupID = "data"
-	root.AddCommand(liabilitiesCmd)
-
-	importCmd := newImportCommand(ctx, state, stdout)
-	importCmd.GroupID = "data"
-	root.AddCommand(importCmd)
-
-	cashflowCmd := newCashflowCommand(ctx, state, stdout)
-	cashflowCmd.GroupID = "data"
-	root.AddCommand(cashflowCmd)
-
-	netWorthCmd := newNetWorthCommand(ctx, state, stdout)
-	netWorthCmd.GroupID = "data"
-	root.AddCommand(netWorthCmd)
-
-	budgetsCmd := newBudgetsCommand(ctx, state, stdout)
-	budgetsCmd.GroupID = "data"
-	root.AddCommand(budgetsCmd)
-
-	rulesCmd := newRulesCommand(ctx, state, stdout)
-	rulesCmd.GroupID = "data"
-	root.AddCommand(rulesCmd)
-
-	syncCmd := newSyncCommand(ctx, state, stdout)
-	syncCmd.GroupID = "data"
-	root.AddCommand(syncCmd)
+	registerDataCommands(ctx, state, stdout, root, true)
 
 	linkCmd := newLinkCommand(ctx, state, stdout)
 	linkCmd.GroupID = "config"
@@ -226,13 +172,44 @@ link financial institutions and sync transactions locally.
 	feedbackCmd.GroupID = "utils"
 	root.AddCommand(feedbackCmd)
 
+	return root
+}
+
+func registerDataCommands(ctx context.Context, state *runtimeState, stdout io.Writer, parent *cobra.Command, includeLiveCommands bool) {
+	commands := []*cobra.Command{
+		newAccountsCommand(ctx, state, stdout),
+		newTransactionsCommand(ctx, state, stdout),
+		newCategoriesCommand(ctx, state, stdout),
+		newTagsCommand(ctx, state, stdout),
+		newRecurringCommand(ctx, state, stdout),
+		newItemsCommand(ctx, state, stdout),
+		newInvestmentsCommand(ctx, state, stdout),
+		newLiabilitiesCommand(ctx, state, stdout),
+	}
+	if includeLiveCommands {
+		commands = append(commands,
+			newImportCommand(ctx, state, stdout),
+			newCashflowCommand(ctx, state, stdout),
+			newNetWorthCommand(ctx, state, stdout),
+		)
+	}
+	commands = append(commands,
+		newBudgetsCommand(ctx, state, stdout),
+		newRulesCommand(ctx, state, stdout),
+	)
+	if includeLiveCommands {
+		commands = append(commands, newSyncCommand(ctx, state, stdout))
+	}
+	for _, cmd := range commands {
+		cmd.GroupID = "data"
+		parent.AddCommand(cmd)
+	}
+
 	txAlias := newTransactionsCommand(ctx, state, stdout)
 	txAlias.Use = "tx"
 	txAlias.Aliases = nil
 	txAlias.GroupID = "data"
-	root.AddCommand(txAlias)
-
-	return root
+	parent.AddCommand(txAlias)
 }
 
 type cliError struct {

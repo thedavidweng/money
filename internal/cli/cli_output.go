@@ -41,7 +41,8 @@ func writeManualPlan(stdout io.Writer, state *runtimeState, plan *manualAccountP
 func writeTransactionsPage(stdout io.Writer, state *runtimeState, command string, transactions []core.Transaction, limit, offset int, verbose bool) error {
 	page := &contracts.Pagination{Limit: limit, Offset: offset, HasMore: len(transactions) == limit}
 	return render(stdout, state, command, map[string]any{"transactions": transactions}, func() {
-		rows := make([][]string, 0, len(transactions))
+		rows := make([][]string, len(transactions))
+		rowCells := make([]string, len(transactions)*6)
 		for i := range transactions {
 			tx := &transactions[i]
 			cat := ""
@@ -54,9 +55,10 @@ func writeTransactionsPage(stdout io.Writer, state *runtimeState, command string
 			}
 			if tx.NeedsReview {
 				if status != "" {
-					status += ","
+					status = "pending,review"
+				} else {
+					status = "review"
 				}
-				status += "review"
 			}
 			if tx.Removed {
 				status = "removed"
@@ -69,7 +71,14 @@ func writeTransactionsPage(stdout io.Writer, state *runtimeState, command string
 			if accountName == "" {
 				accountName = "-"
 			}
-			rows = append(rows, []string{tx.Date, accountName, merchant, colorAmount(stdout, tx.Amount), cat, status})
+			row := rowCells[i*6 : (i+1)*6]
+			row[0] = tx.Date
+			row[1] = accountName
+			row[2] = merchant
+			row[3] = colorAmount(stdout, tx.Amount)
+			row[4] = cat
+			row[5] = status
+			rows[i] = row
 		}
 		renderTable(stdout, []string{"DATE", "ACCOUNT", "MERCHANT", "AMOUNT", "CATEGORY", "STATUS"}, rows)
 		if !verbose {
