@@ -198,7 +198,7 @@ func (p bridgeProvider) Sync(ctx context.Context, item *ProviderItem, sink SyncS
 		return SyncResult{}, err
 	}
 	nextCursor := item.TransactionCursor
-	batchSink, useBatch := sink.(batchTransactionSink)
+	_, useBatch := sink.(batchTransactionSink)
 	var mapped []Transaction
 	if useBatch {
 		mapped = make([]Transaction, 0, len(transactions))
@@ -209,7 +209,7 @@ func (p bridgeProvider) Sync(ctx context.Context, item *ProviderItem, sink SyncS
 		}
 		flushing := mapped
 		mapped = nil
-		if err := batchSink.UpsertTransactions(ctx, flushing); err != nil {
+		if err := UpsertTransactions(ctx, sink, flushing); err != nil {
 			return err
 		}
 		if item.TransactionCursor == "" {

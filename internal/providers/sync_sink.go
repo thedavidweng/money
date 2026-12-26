@@ -1,6 +1,11 @@
 package providers
 
-import "context"
+import (
+	"context"
+	"sync"
+)
+
+var batchUpsertMu sync.Mutex
 
 type batchTransactionSink interface {
 	UpsertTransactions(context.Context, []Transaction) error
@@ -12,6 +17,8 @@ func UpsertTransactions(ctx context.Context, sink SyncSink, transactions []Trans
 		return nil
 	}
 	if batchSink, ok := sink.(batchTransactionSink); ok {
+		batchUpsertMu.Lock()
+		defer batchUpsertMu.Unlock()
 		return batchSink.UpsertTransactions(ctx, transactions)
 	}
 	for i := range transactions {
