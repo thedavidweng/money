@@ -353,6 +353,45 @@ func TestFetchSnapTradeTransactionsParallelReturnsLowestIndexError(t *testing.T)
 	}
 }
 
+func TestSnapTradeProviderSyncKeepsAccountBatchesIndependent(t *testing.T) {
+	client := &fakeSnapTradeClient{
+		accounts: []SnapTradeAccount{{ID: "acc_1", Currency: "USD"}, {ID: "acc_2", Currency: "USD"}},
+		txByAccount: map[string][]SnapTradeTransaction{
+			"acc_1": {{ID: "tx_1", Date: "2026-12-10", Currency: "USD"}},
+			"acc_2": {{ID: "tx_2", Date: "2026-12-10", Currency: "USD"}},
+		},
+	}
+	provider := snapTradeProvider{client: client}
+	sink := &failSecondBatchSink{err: errors.New("second batch failed")}
+
+	_, err := provider.Sync(context.Background(), &ProviderItem{ID: "pi_1", EncryptedAccessToken: []byte("token")}, sink)
+	if err == nil || !strings.Contains(err.Error(), "second batch failed") {
+		t.Fatalf("sync error = %v", err)
+	}
+	if len(sink.transactions) != 1 || sink.transactions[0].ProviderTransactionID != "tx_1" {
+		t.Fatalf("first account batch was not preserved: %#v", sink.transactions)
+	}
+}
+
+type failSecondBatchSink struct {
+	recordingSyncSink
+	calls int
+	err   error
+}
+
+func (s *failSecondBatchSink) UpsertTransactions(ctx context.Context, transactions []Transaction) error {
+	s.calls++
+	if s.calls == 2 {
+		return s.err
+	}
+	for i := range transactions {
+		if err := s.recordingSyncSink.UpsertTransaction(ctx, &transactions[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func TestSnapTradeTransactionsWithoutIDsRemainDistinct(t *testing.T) {
 	txs := []SnapTradeTransaction{
 		{Date: "2026-12-10T00:00:00Z", Type: "FEE", Description: "FEE", Amount: -1.25, Currency: "USD"},

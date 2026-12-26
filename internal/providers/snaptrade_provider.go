@@ -139,10 +139,18 @@ func (p snapTradeProvider) Sync(ctx context.Context, item *ProviderItem, sink Sy
 		return SyncResult{}, err
 	}
 	transactions := mapSnapTradeTransactionsByAccount(item.ID, accounts, transactionsByAccount)
-	if err := UpsertTransactions(ctx, sink, transactions); err != nil {
-		return SyncResult{}, err
+	offset := 0
+	for i := range accounts {
+		count := 0
+		if i < len(transactionsByAccount) {
+			count = len(transactionsByAccount[i])
+		}
+		if err := UpsertTransactions(ctx, sink, transactions[offset:offset+count]); err != nil {
+			return SyncResult{}, err
+		}
+		result.TransactionsAdded += count
+		offset += count
 	}
-	result.TransactionsAdded += len(transactions)
 
 	if watermark := snapTradeTransactionWatermark(accounts); watermark != "" {
 		result.NextTransactionCursor = watermark
