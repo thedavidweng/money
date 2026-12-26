@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
@@ -938,5 +939,65 @@ func TestSQLiteStoreApplyRulesLowerPriorityMatchesWhenHigherConditionIsNull(t *t
 	}
 	if result.TransactionsUpdated != 1 {
 		t.Fatalf("transactions updated = %d, want 1", result.TransactionsUpdated)
+	}
+}
+
+func TestSQLiteStoreApplyRulesContainsStopsAtEmbeddedNUL(t *testing.T) {
+	ctx := context.Background()
+	db, err := OpenDemo(ctx)
+	if err != nil {
+		t.Fatalf("open demo: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.db.ExecContext(ctx, `
+INSERT INTO accounts (id, source_kind, name, type, current_balance_minor_units, currency, created_at, updated_at)
+VALUES ('acc_nul_rule', 'manual', 'Checking', 'depository', 0, 'USD', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+	if _, err := db.db.ExecContext(ctx, `
+INSERT INTO transactions (id, account_id, source_kind, date, amount_minor_units, currency, name, category_source, created_at, updated_at)
+VALUES ('tx_nul_rule', 'acc_nul_rule', 'manual', '2026-01-01', -100, 'USD', ?, 'none', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`, "SHOP\x00ZZFEE"); err != nil {
+		t.Fatalf("insert transaction: %v", err)
+	}
+	categories, err := db.ListCategories(ctx)
+	if err != nil || len(categories) == 0 {
+		t.Skip("demo has no categories")
+	}
+	if _, err := db.CreateRule(ctx, &core.Rule{
+		Name: "embedded nul suffix", ConditionField: "name", ConditionOp: "contains", ConditionValue: "zzfee",
+		ActionType: "set_category", ActionValue: categories[0].ID, Priority: 10, Enabled: true,
+	}); err != nil {
+		t.Fatalf("create rule: %v", err)
+	}
+	result, err := db.ApplyRules(ctx)
+	if err != nil {
+		t.Fatalf("apply rules: %v", err)
+	}
+	if result.TransactionsUpdated != 0 {
+		t.Fatalf("transactions updated = %d, want 0", result.TransactionsUpdated)
+	}
+
+	if _, err := db.db.ExecContext(ctx, `UPDATE transactions SET name = 'SHOPZZFEE' WHERE id = 'tx_nul_rule'`); err != nil {
+		t.Fatalf("remove embedded NUL: %v", err)
+	}
+	result, err = db.ApplyRules(ctx)
+	if err != nil {
+		t.Fatalf("reapply rules: %v", err)
+	}
+	if result.TransactionsUpdated != 1 {
+		t.Fatalf("transactions updated without NUL = %d, want 1", result.TransactionsUpdated)
+	}
+}
+
+func TestContainsASCIIBytesEmbeddedNULSemantics(t *testing.T) {
+	if containsASCIIBytes(sql.RawBytes("shop\x00zzfee"), []byte("zzfee")) {
+		t.Fatal("containsASCIIBytes matched past an embedded NUL")
+	}
+	if !containsASCIIBytes(sql.RawBytes("shopzzfee"), []byte("zzfee\x00suffix")) {
+		t.Fatal("containsASCIIBytes did not stop the rule value at an embedded NUL")
+	}
+	if !containsASCIIBytes(sql.RawBytes("anything"), []byte{0, 'x'}) {
+		t.Fatal("containsASCIIBytes did not treat a leading NUL rule value as empty")
 	}
 }

@@ -624,6 +624,12 @@ func equalsASCIIBytes(value sql.RawBytes, lowercaseNeedle []byte) bool {
 }
 
 func containsASCIIBytes(value sql.RawBytes, lowercaseNeedle []byte) bool {
+	if i := bytes.IndexByte(lowercaseNeedle, 0); i >= 0 {
+		lowercaseNeedle = lowercaseNeedle[:i]
+	}
+	if i := bytes.IndexByte(value, 0); i >= 0 {
+		value = value[:i]
+	}
 	if len(lowercaseNeedle) == 0 {
 		return true
 	}
