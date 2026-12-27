@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -586,16 +587,31 @@ func validateSnapTradeJSONEnd(decoder *json.Decoder, body io.Reader) error {
 
 func validateSnapTradeJSONTrailing(reader io.Reader) error {
 	var buf [64]byte
+	pending := 0
 	for {
-		n, err := reader.Read(buf[:])
-		if n > 0 && len(bytes.TrimSpace(buf[:n])) != 0 {
-			return errors.New("unexpected data after JSON response")
+		n, readErr := reader.Read(buf[pending:])
+		total := pending + n
+		consumed := 0
+		for consumed < total {
+			r, size := utf8.DecodeRune(buf[consumed:total])
+			if r == utf8.RuneError && size == 1 && !utf8.FullRune(buf[consumed:total]) {
+				break
+			}
+			if !unicode.IsSpace(r) {
+				return errors.New("unexpected data after JSON response")
+			}
+			consumed += size
 		}
-		if err == io.EOF {
+		pending = total - consumed
+		copy(buf[:pending], buf[consumed:total])
+		if readErr == io.EOF {
+			if pending != 0 {
+				return errors.New("unexpected data after JSON response")
+			}
 			return nil
 		}
-		if err != nil {
-			return err
+		if readErr != nil {
+			return readErr
 		}
 	}
 }

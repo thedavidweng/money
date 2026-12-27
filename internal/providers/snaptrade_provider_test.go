@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -507,6 +508,40 @@ func TestSnapTradeClientRejectsTrailingJSON(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateSnapTradeJSONTrailingAcceptsSplitUTF8Whitespace(t *testing.T) {
+	trailing := []byte(" \u0085\u3000\u2028\n")
+	for _, chunkSize := range []int{1, 2, 3, 4, 64} {
+		reader := &fixedChunkReader{data: trailing, chunkSize: chunkSize}
+		if err := validateSnapTradeJSONTrailing(reader); err != nil {
+			t.Fatalf("chunk size %d: %v", chunkSize, err)
+		}
+	}
+	if err := validateSnapTradeJSONTrailing(&fixedChunkReader{data: []byte{0xE3, 0x81}, chunkSize: 1}); err == nil {
+		t.Fatal("expected error for incomplete UTF-8 sequence")
+	}
+}
+
+type fixedChunkReader struct {
+	data      []byte
+	chunkSize int
+}
+
+func (r *fixedChunkReader) Read(dst []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := r.chunkSize
+	if len(dst) < n {
+		n = len(dst)
+	}
+	if len(r.data) < n {
+		n = len(r.data)
+	}
+	copy(dst, r.data[:n])
+	r.data = r.data[n:]
+	return n, nil
 }
 
 func TestSnapTradeErrorsRedactUserSecret(t *testing.T) {
