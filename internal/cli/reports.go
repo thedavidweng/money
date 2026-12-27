@@ -27,9 +27,15 @@ func newCashflowCommand(ctx context.Context, state *runtimeState, stdout io.Writ
 				return err
 			}
 			return render(stdout, state, "cashflow", map[string]any{"periods": periods}, func() {
-				rows := make([][]string, 0, len(periods))
-				for _, p := range periods {
-					rows = append(rows, []string{p.Period, colorAmount(stdout, p.Income), colorAmount(stdout, p.Expenses), colorAmount(stdout, p.Net)})
+				useColor := supportsColor(stdout)
+				rows, cells := newTableRows(len(periods), 4)
+				for i := range periods {
+					p := &periods[i]
+					row := cells[i*4 : (i+1)*4]
+					row[0] = p.Period
+					row[1] = colorAmountIf(useColor, p.Income)
+					row[2] = colorAmountIf(useColor, p.Expenses)
+					row[3] = colorAmountIf(useColor, p.Net)
 				}
 				renderTable(stdout, []string{"PERIOD", "INCOME", "EXPENSES", "NET"}, rows)
 			})

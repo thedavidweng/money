@@ -32,33 +32,34 @@ func newAccountsCommand(ctx context.Context, state *runtimeState, stdout io.Writ
 				return err
 			}
 			return render(stdout, state, "accounts.list", map[string]any{"accounts": accounts}, func() {
+				useColor := supportsColor(stdout)
 				headers := []string{"NAME", "TYPE", "BALANCE", "CURRENCY", "SOURCE"}
 				if verbose {
 					headers = []string{"ID", "NAME", "TYPE", "BALANCE", "AVAILABLE", "AVAILABLE CREDIT", "CURRENCY", "SOURCE", "PROVIDER", "PROVIDER ACCOUNT ID", "UPDATED"}
 				}
-				rows := make([][]string, 0, len(accounts))
+				colCount := len(headers)
+				rows, cells := newTableRows(len(accounts), colCount)
 				for i := range accounts {
 					a := &accounts[i]
+					row := cells[i*colCount : (i+1)*colCount]
 					if verbose {
-						avail := "-"
-						if a.AvailableBalance != nil {
-							avail = *a.AvailableBalance
-						}
-						availCredit := "-"
-						if a.AvailableCredit != nil {
-							availCredit = *a.AvailableCredit
-						}
-						provider := "-"
-						if a.Source.Provider != nil {
-							provider = *a.Source.Provider
-						}
-						providerAccountID := "-"
-						if a.Source.ProviderAccountID != nil {
-							providerAccountID = *a.Source.ProviderAccountID
-						}
-						rows = append(rows, []string{a.ID, a.DisplayName, a.Type, colorAmount(stdout, a.CurrentBalance), colorAmount(stdout, avail), colorAmount(stdout, availCredit), a.Currency, a.Source.Kind, provider, providerAccountID, a.UpdatedAt})
+						row[0] = a.ID
+						row[1] = a.DisplayName
+						row[2] = a.Type
+						row[3] = colorAmountIf(useColor, a.CurrentBalance)
+						row[4] = colorAmountIf(useColor, dashOr(a.AvailableBalance))
+						row[5] = colorAmountIf(useColor, dashOr(a.AvailableCredit))
+						row[6] = a.Currency
+						row[7] = a.Source.Kind
+						row[8] = dashOr(a.Source.Provider)
+						row[9] = dashOr(a.Source.ProviderAccountID)
+						row[10] = a.UpdatedAt
 					} else {
-						rows = append(rows, []string{a.DisplayName, a.Type, colorAmount(stdout, a.CurrentBalance), a.Currency, a.Source.Kind})
+						row[0] = a.DisplayName
+						row[1] = a.Type
+						row[2] = colorAmountIf(useColor, a.CurrentBalance)
+						row[3] = a.Currency
+						row[4] = a.Source.Kind
 					}
 				}
 				renderTable(stdout, headers, rows)

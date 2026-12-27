@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -86,6 +87,36 @@ func TestRenderTableModelMatchesReferenceForParityCases(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRenderTableModelConcurrentPooledScratch(t *testing.T) {
+	model := tableModel{
+		headers: []string{"SCRIPT", "AMOUNT", "TEXT"},
+		rows: [][]string{
+			{"表", "\x1b[31m-12.50\x1b[0m", "e\u0301"},
+			{"plain", "\x1b[32m1200.00\x1b[0m", "z"},
+		},
+	}
+	var reference bytes.Buffer
+	renderTableModel(&reference, model)
+	want := reference.String()
+
+	var wg sync.WaitGroup
+	for worker := 0; worker < 8; worker++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				var got bytes.Buffer
+				renderTableModel(&got, model)
+				if got.String() != want {
+					t.Errorf("concurrent table output mismatch\ngot:  %q\nwant: %q", got.String(), want)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func stripANSIEscapes(s string) string {

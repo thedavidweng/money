@@ -37,12 +37,14 @@ func newRulesListCommand(ctx context.Context, state *runtimeState, stdout io.Wri
 				return err
 			}
 			return render(stdout, state, "rules.list", map[string]any{"rules": rules}, func() {
-				rows := make([][]string, 0, len(rules))
+				rows, cells := newTableRows(len(rules), 4)
 				for i := range rules {
 					r := &rules[i]
-					condition := fmt.Sprintf("%s %s %q", r.ConditionField, r.ConditionOp, r.ConditionValue)
-					action := fmt.Sprintf("%s %q", r.ActionType, r.ActionValue)
-					rows = append(rows, []string{r.Name, condition, action, fmt.Sprintf("%d", r.Priority)})
+					row := cells[i*4 : (i+1)*4]
+					row[0] = r.Name
+					row[1] = fmt.Sprintf("%s %s %q", r.ConditionField, r.ConditionOp, r.ConditionValue)
+					row[2] = fmt.Sprintf("%s %q", r.ActionType, r.ActionValue)
+					row[3] = fmt.Sprintf("%d", r.Priority)
 				}
 				renderTable(stdout, []string{"NAME", "IF", "THEN", "PRIORITY"}, rows)
 			})

@@ -291,8 +291,8 @@ func supportsColor(w io.Writer) bool {
 	return supported
 }
 
-func colorAmount(w io.Writer, amount string) string {
-	if !supportsColor(w) {
+func colorAmountIf(useColor bool, amount string) string {
+	if !useColor {
 		return amount
 	}
 	if amount == "" || amount == "-" || amount == "0" || amount == "0.00" || amount == "-0.00" {
@@ -304,6 +304,10 @@ func colorAmount(w io.Writer, amount string) string {
 	return "\033[32m" + amount + "\033[0m"
 }
 
-func colorAmountFloat(w io.Writer, amount float64) string {
-	return colorAmount(w, fmt.Sprintf("%.2f", amount))
+func colorAmount(w io.Writer, amount string) string {
+	return colorAmountIf(supportsColor(w), amount)
+}
+
+func colorAmountFloatIf(useColor bool, amount float64) string {
+	return colorAmountIf(useColor, fmt.Sprintf("%.2f", amount))
 }
