@@ -45,6 +45,7 @@ func parallelMap[T, R any](ctx context.Context, workers int, inputs []T, fn func
 		workers: workers,
 	}
 	state.wg.Add(workers)
+	state.next.Store(int64(workers))
 	for worker := 1; worker < workers; worker++ {
 		go parallelMapWorker(state, worker)
 	}
@@ -71,6 +72,7 @@ type parallelMapState[T, R any] struct {
 	results  []R
 	errs     []error
 	finished atomic.Int64
+	next     atomic.Int64
 	once     sync.Once
 	errOnce  sync.Once
 	wg       sync.WaitGroup
@@ -79,8 +81,16 @@ type parallelMapState[T, R any] struct {
 
 func parallelMapWorker[T, R any](state *parallelMapState[T, R], worker int) {
 	defer state.wg.Done()
-	for index := worker; index < len(state.inputs); index += state.workers {
-		parallelMapRun(state, index, index >= state.workers)
+	parallelMapRun(state, worker, false)
+	if len(state.inputs) <= state.workers {
+		return
+	}
+	for {
+		index := int(state.next.Add(1) - 1)
+		if index >= len(state.inputs) {
+			return
+		}
+		parallelMapRun(state, index, true)
 	}
 }
 
