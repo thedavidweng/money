@@ -46,8 +46,8 @@ func (m *MonarchImporter) Import(ctx context.Context, store ImportStore, batchID
 	if err := state.importAccounts(payload.accounts); err != nil {
 		return result, err
 	}
-	for i := range payload.transactions {
-		if err := state.processTransaction(&payload.transactions[i]); err != nil {
+	for i := 0; i < payload.transactions.rowCount(); i++ {
+		if err := state.processTransaction(payload.transactions.at(i)); err != nil {
 			return result, err
 		}
 	}
@@ -121,10 +121,7 @@ func (s *monarchImportState) processTransaction(mt *monarchParsedTransaction) er
 	if mt.Category != "" {
 		tx.CategoryName = &mt.Category
 	}
-	if s.writer.useBatchStore() {
-		return s.writer.addBatch(&tx, mt.RowHash, 0)
-	}
-	return s.writer.addSingular(tx, mt.RowHash, 0)
+	return s.writer.add(&tx, mt.RowHash, 0)
 }
 
 type monarchAccount struct {
@@ -162,7 +159,7 @@ type monarchParsedTransaction struct {
 
 type monarchParsedPayload struct {
 	accounts     []monarchAccount
-	transactions []monarchParsedTransaction
+	transactions importRows[monarchParsedTransaction]
 }
 
 func parseMonarchPayload(r io.Reader) (monarchParsedPayload, error) {
@@ -180,10 +177,10 @@ func parseMonarchPayload(r io.Reader) (monarchParsedPayload, error) {
 	}
 
 	payload := monarchParsedPayload{
-		accounts:     make([]monarchAccount, 0, initialImportAccountsCapacity),
-		transactions: make([]monarchParsedTransaction, 0, initialImportRecordsCapacity),
+		accounts: make([]monarchAccount, 0, initialImportAccountsCapacity),
 	}
 	hasher := newRowHasher()
+	interner := newStringInterner()
 	for decoder.More() {
 		keyToken, err := decoder.Token()
 		if err != nil {
@@ -196,12 +193,12 @@ func parseMonarchPayload(r io.Reader) (monarchParsedPayload, error) {
 		switch {
 		case strings.EqualFold(key, "accounts"):
 			payload.accounts = payload.accounts[:0]
-			if err := decodeMonarchAccounts(decoder, &payload.accounts); err != nil {
+			if err := decodeMonarchAccounts(decoder, &payload.accounts, interner); err != nil {
 				return monarchParsedPayload{}, err
 			}
 		case strings.EqualFold(key, "transactions"):
-			payload.transactions = payload.transactions[:0]
-			if err := decodeMonarchTransactions(decoder, &payload.transactions, &hasher); err != nil {
+			payload.transactions.reset()
+			if err := decodeMonarchTransactions(decoder, &payload.transactions, &hasher, interner); err != nil {
 				return monarchParsedPayload{}, err
 			}
 		default:
@@ -217,7 +214,7 @@ func parseMonarchPayload(r io.Reader) (monarchParsedPayload, error) {
 	return payload, nil
 }
 
-func decodeMonarchAccounts(decoder *json.Decoder, accounts *[]monarchAccount) error {
+func decodeMonarchAccounts(decoder *json.Decoder, accounts *[]monarchAccount, interner stringInterner) error {
 	token, err := decoder.Token()
 	if err != nil {
 		return err
@@ -230,17 +227,21 @@ func decodeMonarchAccounts(decoder *json.Decoder, accounts *[]monarchAccount) er
 		return fmt.Errorf("expected Monarch accounts array")
 	}
 	for decoder.More() {
-		var account monarchAccount
-		if err := decoder.Decode(&account); err != nil {
+		rows, account := growImportRow(*accounts)
+		*accounts = rows
+		*account = monarchAccount{}
+		if err := decoder.Decode(account); err != nil {
 			return err
 		}
-		*accounts = appendImportRow(*accounts, account)
+		account.ID = interner.intern(account.ID)
+		account.Name = interner.intern(account.Name)
+		account.Currency = interner.intern(account.Currency)
 	}
 	_, err = decoder.Token()
 	return err
 }
 
-func decodeMonarchTransactions(decoder *json.Decoder, transactions *[]monarchParsedTransaction, hasher *rowHasher) error {
+func decodeMonarchTransactions(decoder *json.Decoder, transactions *importRows[monarchParsedTransaction], hasher *rowHasher, interner stringInterner) error {
 	token, err := decoder.Token()
 	if err != nil {
 		return err
@@ -253,24 +254,22 @@ func decodeMonarchTransactions(decoder *json.Decoder, transactions *[]monarchPar
 		return fmt.Errorf("expected Monarch transactions array")
 	}
 	var row monarchTransaction
-	var parsed monarchParsedTransaction
 	for decoder.More() {
 		row = monarchTransaction{}
 		if err := decoder.Decode(&row); err != nil {
 			return err
 		}
-		parsed = monarchParsedTransaction{
-			AccountID:    row.AccountID,
-			Date:         row.Date,
-			AmountMinor:  int64(row.Amount * 100),
-			Currency:     row.Currency,
-			Name:         row.Name,
-			MerchantName: row.MerchantName,
-			Category:     row.Category,
-			Pending:      row.Pending,
-			RowHash:      hasher.monarchRow(&row),
-		}
-		*transactions = appendImportRow(*transactions, parsed)
+		amountMinor := int64(row.Amount * 100)
+		parsed := transactions.grow()
+		parsed.AccountID = interner.intern(row.AccountID)
+		parsed.Date = interner.intern(row.Date)
+		parsed.AmountMinor = amountMinor
+		parsed.Currency = interner.intern(row.Currency)
+		parsed.Name = row.Name
+		parsed.MerchantName = row.MerchantName
+		parsed.Category = interner.intern(row.Category)
+		parsed.Pending = row.Pending
+		parsed.RowHash = hasher.monarchRow(&row, amountMinor)
 	}
 	_, err = decoder.Token()
 	return err

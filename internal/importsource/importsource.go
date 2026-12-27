@@ -69,11 +69,59 @@ const (
 	initialImportAccountsCapacity = 16
 )
 
-func appendImportRow[T any](rows []T, row T) []T {
+type stringInterner struct {
+	values map[string]string
+}
+
+func newStringInterner() stringInterner {
+	return stringInterner{values: make(map[string]string, 64)}
+}
+
+func (interner stringInterner) intern(value string) string {
+	if value == "" {
+		return value
+	}
+	if interned, ok := interner.values[value]; ok {
+		return interned
+	}
+	interner.values[value] = value
+	return value
+}
+
+func growImportRow[T any](rows []T) (grown []T, dst *T) {
 	if len(rows) == cap(rows) {
 		rows = slices.Grow(rows, cap(rows))
 	}
-	return append(rows, row)
+	idx := len(rows)
+	rows = rows[:idx+1]
+	return rows, &rows[idx]
+}
+
+type importRows[T any] struct {
+	chunks []*[initialImportRecordsCapacity]T
+	length int
+}
+
+func (rows *importRows[T]) rowCount() int {
+	return rows.length
+}
+
+func (rows *importRows[T]) reset() {
+	rows.length = 0
+}
+
+func (rows *importRows[T]) at(index int) *T {
+	return &rows.chunks[index/initialImportRecordsCapacity][index%initialImportRecordsCapacity]
+}
+
+func (rows *importRows[T]) grow() *T {
+	chunkIndex := rows.length / initialImportRecordsCapacity
+	if chunkIndex == len(rows.chunks) {
+		rows.chunks = append(rows.chunks, new([initialImportRecordsCapacity]T))
+	}
+	index := rows.length
+	rows.length++
+	return &rows.chunks[chunkIndex][index%initialImportRecordsCapacity]
 }
 
 func importProvenance(sourceName, batchID string) core.Source {

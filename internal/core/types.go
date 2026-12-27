@@ -7,9 +7,9 @@ import (
 	"crypto/rand"
 	"encoding/base32"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 type Money struct {
@@ -18,13 +18,10 @@ type Money struct {
 }
 
 func FormatMinorUnits(minorUnits int64, currency string) string {
-	if minorUnits == math.MinInt64 {
-		return formatMinorUnitsSlow(minorUnits)
-	}
 	negative := minorUnits < 0
 	u := uint64(minorUnits)
 	if negative {
-		u = uint64(-minorUnits)
+		u = -u
 	}
 	var arr [24]byte
 	buf := arr[:0]
@@ -47,59 +44,53 @@ func FormatMinorUnits(minorUnits int64, currency string) string {
 	return string(buf)
 }
 
-func formatMinorUnitsSlow(minorUnits int64) string {
-	negative := minorUnits < 0
-	if negative {
-		minorUnits = -minorUnits
+func ParseUnsignedDecimalMinorUnits(input string) (int64, error) {
+	if unsignedDecimalFastPath(input) {
+		return parseUnsignedDecimalMinorUnitsNormalized(input)
 	}
-	whole := minorUnits / 100
-	frac := minorUnits % 100
-	var arr [24]byte
-	buf := arr[:0]
-	if negative {
-		buf = append(buf, '-')
-	}
-	buf = strconv.AppendInt(buf, whole, 10)
-	buf = append(buf, '.')
-	if frac >= 0 && frac < 10 {
-		buf = append(buf, '0')
-	}
-	buf = strconv.AppendInt(buf, frac, 10)
-	return string(buf)
+	normalized := strings.ReplaceAll(strings.TrimSpace(input), ",", "")
+	return parseUnsignedDecimalMinorUnitsNormalized(normalized)
 }
 
-func ParseUnsignedDecimalMinorUnits(input string) (int64, error) {
-	normalized := strings.ReplaceAll(strings.TrimSpace(input), ",", "")
+func unsignedDecimalFastPath(input string) bool {
+	for i := 0; i < len(input); i++ {
+		c := input[i]
+		if c == ',' || c <= ' ' || c >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func parseUnsignedDecimalMinorUnitsNormalized(normalized string) (int64, error) {
 	if normalized == "" {
 		return 0, fmt.Errorf("amount is required")
 	}
-	if strings.HasPrefix(normalized, "+") || strings.HasPrefix(normalized, "-") {
+	if normalized[0] == '+' || normalized[0] == '-' {
 		return 0, fmt.Errorf("amount must be unsigned")
 	}
 
-	whole, frac, hasFrac := strings.Cut(normalized, ".")
-	if whole == "" {
-		whole = "0"
-	}
+	whole, frac, _ := strings.Cut(normalized, ".")
 	if !onlyDigits(whole) {
 		return 0, fmt.Errorf("amount must contain only digits, thousands separators, and one decimal point")
-	}
-	if !hasFrac {
-		frac = "00"
 	}
 	if len(frac) > 2 || !onlyDigits(frac) {
 		return 0, fmt.Errorf("amount must use at most two decimal places")
 	}
-	for len(frac) < 2 {
-		frac += "0"
+	wholeUnits := int64(0)
+	if whole != "" {
+		var err error
+		wholeUnits, err = strconv.ParseInt(whole, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("amount is too large")
+		}
 	}
-	wholeUnits, err := strconv.ParseInt(whole, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("amount is too large")
-	}
-	fractionUnits, err := strconv.ParseInt(frac, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("amount is invalid")
+	fractionUnits := int64(0)
+	switch len(frac) {
+	case 1:
+		fractionUnits = int64(frac[0]-'0') * 10
+	case 2:
+		fractionUnits = int64(frac[0]-'0')*10 + int64(frac[1]-'0')
 	}
 	return wholeUnits*100 + fractionUnits, nil
 }
@@ -115,11 +106,45 @@ func SignedManualBalance(accountType string, unsignedMinorUnits int64) (signedMi
 	}
 }
 
+const (
+	localIDEntropyBytes      = 16
+	localIDsPerEntropyFill   = 256
+	localIDEntropyBufferSize = localIDEntropyBytes * localIDsPerEntropyFill
+)
+
+type localIDEntropyBuffer struct {
+	data   [localIDEntropyBufferSize]byte
+	cursor int
+}
+
+var localIDEntropyPool = sync.Pool{
+	New: func() any {
+		return &localIDEntropyBuffer{cursor: localIDEntropyBufferSize}
+	},
+}
+
+func readLocalIDEntropy(raw *[localIDEntropyBytes]byte) error {
+	entropy, ok := localIDEntropyPool.Get().(*localIDEntropyBuffer)
+	if !ok {
+		entropy = &localIDEntropyBuffer{cursor: localIDEntropyBufferSize}
+	}
+	if entropy.cursor == len(entropy.data) {
+		if _, err := rand.Read(entropy.data[:]); err != nil {
+			return err
+		}
+		entropy.cursor = 0
+	}
+	copy(raw[:], entropy.data[entropy.cursor:entropy.cursor+localIDEntropyBytes])
+	entropy.cursor += localIDEntropyBytes
+	localIDEntropyPool.Put(entropy)
+	return nil
+}
+
 var lowerBase32 = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
 
 func NewLocalID(prefix string) (string, error) {
-	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err != nil {
+	var raw [localIDEntropyBytes]byte
+	if err := readLocalIDEntropy(&raw); err != nil {
 		return "", err
 	}
 	encodedLen := lowerBase32.EncodedLen(len(raw))

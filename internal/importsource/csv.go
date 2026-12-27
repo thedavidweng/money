@@ -59,7 +59,7 @@ func (c *CSVImporter) Import(ctx context.Context, store ImportStore, batchID str
 	if err != nil {
 		return Result{}, ImportError{Code: "INVALID_CSV", Message: err.Error()}
 	}
-	if len(records) == 0 {
+	if records.rowCount() == 0 {
 		return Result{}, ImportError{Code: "EMPTY_CSV", Message: "CSV has no data rows"}
 	}
 	if missingColumn != "" {
@@ -71,8 +71,8 @@ func (c *CSVImporter) Import(ctx context.Context, store ImportStore, batchID str
 	source := importProvenance("csv", batchID)
 	writer := newTxBatchWriter(ctx, store, &result, csvTxBatchWriter)
 
-	for i := range records {
-		record := &records[i]
+	for i := 0; i < records.rowCount(); i++ {
+		record := records.at(i)
 		if !record.amountValid {
 			result.DuplicatesSkipped++
 			continue
@@ -114,11 +114,7 @@ func (c *CSVImporter) Import(ctx context.Context, store ImportStore, batchID str
 			CategorySource:   "none",
 			Source:           source,
 		}
-		if writer.useBatchStore() {
-			if err := writer.addBatch(&tx, record.rowHash, record.rowNumber); err != nil {
-				return result, err
-			}
-		} else if err := writer.addSingular(tx, record.rowHash, record.rowNumber); err != nil {
+		if err := writer.add(&tx, record.rowHash, record.rowNumber); err != nil {
 			return result, err
 		}
 	}
@@ -148,9 +144,10 @@ type csvParsedRecord struct {
 	rowHash     string
 }
 
-func parseCSVRecords(reader *csv.Reader, columns csvColumns) ([]csvParsedRecord, error) {
+func parseCSVRecords(reader *csv.Reader, columns csvColumns) (importRows[csvParsedRecord], error) {
 	hasher := newRowHasher()
-	records := make([]csvParsedRecord, 0, initialImportRecordsCapacity)
+	interner := newStringInterner()
+	var records importRows[csvParsedRecord]
 	rowNumber := 1
 	for {
 		row, err := reader.Read()
@@ -158,28 +155,27 @@ func parseCSVRecords(reader *csv.Reader, columns csvColumns) ([]csvParsedRecord,
 			break
 		}
 		if err != nil {
-			return nil, err
+			return importRows[csvParsedRecord]{}, err
 		}
 		rowNumber++
 		if len(row) == 0 {
 			continue
 		}
 
-		accountName := cellAt(row, columns.accountName)
+		accountName := interner.intern(cellAt(row, columns.accountName))
 		if accountName == "" {
 			accountName = "CSV Import"
 		}
 		amountMinor, amountErr := parseCSVAmount(cellAt(row, columns.amount))
-		records = appendImportRow(records, csvParsedRecord{
-			rowNumber:   rowNumber,
-			date:        cellAt(row, columns.date),
-			amountMinor: amountMinor,
-			amountValid: amountErr == nil,
-			name:        cellAt(row, columns.name),
-			currency:    cellAt(row, columns.currency),
-			accountName: accountName,
-			rowHash:     hasher.csvRow(row),
-		})
+		record := records.grow()
+		record.rowNumber = rowNumber
+		record.date = interner.intern(cellAt(row, columns.date))
+		record.amountMinor = amountMinor
+		record.amountValid = amountErr == nil
+		record.name = cellAt(row, columns.name)
+		record.currency = interner.intern(cellAt(row, columns.currency))
+		record.accountName = accountName
+		record.rowHash = hasher.csvRow(row)
 	}
 	return records, nil
 }
@@ -206,7 +202,16 @@ func cellAt(row []string, idx int) string {
 	if idx < 0 || idx >= len(row) {
 		return ""
 	}
-	return strings.TrimSpace(row[idx])
+	cell := row[idx]
+	if cell == "" {
+		return cell
+	}
+	first := cell[0]
+	last := cell[len(cell)-1]
+	if first > ' ' && last > ' ' && first < 0x80 && last < 0x80 {
+		return cell
+	}
+	return strings.TrimSpace(cell)
 }
 
 func parseCSVAmount(amount string) (int64, error) {
