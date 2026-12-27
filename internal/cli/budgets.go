@@ -45,13 +45,25 @@ func newBudgetsListCommand(ctx context.Context, state *runtimeState, stdout io.W
 				if verbose {
 					headers = []string{"ID", "NAME", "PERIOD", "START", "END", "CURRENCY", "CATEGORIES"}
 				}
-				rows := make([][]string, 0, len(budgets))
+				colCount := len(headers)
+				rows, cells := newTableRows(len(budgets), colCount)
 				for i := range budgets {
 					b := &budgets[i]
+					row := cells[i*colCount : (i+1)*colCount]
 					if verbose {
-						rows = append(rows, []string{b.ID, b.Name, b.Period, b.StartDate, b.EndDate, b.Currency, strconv.Itoa(len(b.Categories))})
+						row[0] = b.ID
+						row[1] = b.Name
+						row[2] = b.Period
+						row[3] = b.StartDate
+						row[4] = b.EndDate
+						row[5] = b.Currency
+						row[6] = strconv.Itoa(len(b.Categories))
 					} else {
-						rows = append(rows, []string{b.Name, b.Period, b.StartDate, b.EndDate, b.Currency})
+						row[0] = b.Name
+						row[1] = b.Period
+						row[2] = b.StartDate
+						row[3] = b.EndDate
+						row[4] = b.Currency
 					}
 				}
 				renderTable(stdout, headers, rows)
@@ -137,14 +149,14 @@ func newBudgetsGetCommand(ctx context.Context, state *runtimeState, stdout io.Wr
 				_, _ = fmt.Fprintf(stdout, "Currency: %s\n", budget.Currency)
 				if len(budget.Categories) > 0 {
 					_, _ = fmt.Fprintln(stdout, "Categories:")
-					rows := make([][]string, 0, len(budget.Categories))
+					useColor := supportsColor(stdout)
+					rows, cells := newTableRows(len(budget.Categories), 3)
 					for i := range budget.Categories {
 						bc := &budget.Categories[i]
-						catID := "-"
-						if bc.CategoryID != nil {
-							catID = *bc.CategoryID
-						}
-						rows = append(rows, []string{bc.Name, colorAmount(stdout, bc.Limit), catID})
+						row := cells[i*3 : (i+1)*3]
+						row[0] = bc.Name
+						row[1] = colorAmountIf(useColor, bc.Limit)
+						row[2] = dashOr(bc.CategoryID)
 					}
 					renderTable(stdout, []string{"NAME", "LIMIT", "CATEGORY ID"}, rows)
 				}

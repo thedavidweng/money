@@ -27,9 +27,17 @@ func newInvestmentsCommand(ctx context.Context, state *runtimeState, stdout io.W
 				return err
 			}
 			return render(stdout, state, "investments.holdings", map[string]any{"holdings": holdings}, func() {
-				rows := make([][]string, 0, len(holdings))
-				for _, h := range holdings {
-					rows = append(rows, []string{h.AccountID, h.SecurityID, fmt.Sprintf("%.4f", h.Quantity), colorAmountFloat(stdout, h.InstitutionPrice), colorAmountFloat(stdout, h.InstitutionValue), h.Currency})
+				useColor := supportsColor(stdout)
+				rows, cells := newTableRows(len(holdings), 6)
+				for i := range holdings {
+					h := &holdings[i]
+					row := cells[i*6 : (i+1)*6]
+					row[0] = h.AccountID
+					row[1] = h.SecurityID
+					row[2] = fmt.Sprintf("%.4f", h.Quantity)
+					row[3] = colorAmountFloatIf(useColor, h.InstitutionPrice)
+					row[4] = colorAmountFloatIf(useColor, h.InstitutionValue)
+					row[5] = h.Currency
 				}
 				renderTable(stdout, []string{"ACCOUNT", "SECURITY", "QUANTITY", "PRICE", "VALUE", "CURRENCY"}, rows)
 			})
@@ -48,14 +56,17 @@ func newInvestmentsCommand(ctx context.Context, state *runtimeState, stdout io.W
 				return err
 			}
 			return render(stdout, state, "investments.securities", map[string]any{"securities": securities}, func() {
-				rows := make([][]string, 0, len(securities))
+				useColor := supportsColor(stdout)
+				rows, cells := newTableRows(len(securities), 6)
 				for i := range securities {
 					sec := &securities[i]
-					ticker := "-"
-					if sec.TickerSymbol != nil {
-						ticker = *sec.TickerSymbol
-					}
-					rows = append(rows, []string{sec.SecurityID, sec.Name, ticker, sec.Type, colorAmountFloat(stdout, sec.ClosePrice), sec.Currency})
+					row := cells[i*6 : (i+1)*6]
+					row[0] = sec.SecurityID
+					row[1] = sec.Name
+					row[2] = dashOr(sec.TickerSymbol)
+					row[3] = sec.Type
+					row[4] = colorAmountFloatIf(useColor, sec.ClosePrice)
+					row[5] = sec.Currency
 				}
 				renderTable(stdout, []string{"SECURITY ID", "NAME", "TICKER", "TYPE", "CLOSE PRICE", "CURRENCY"}, rows)
 			})
@@ -83,10 +94,16 @@ func newLiabilitiesCommand(ctx context.Context, state *runtimeState, stdout io.W
 				return err
 			}
 			return render(stdout, state, "liabilities.list", map[string]any{"liabilities": liabilities}, func() {
-				rows := make([][]string, 0, len(liabilities))
+				useColor := supportsColor(stdout)
+				rows, cells := newTableRows(len(liabilities), 5)
 				for i := range liabilities {
 					l := &liabilities[i]
-					rows = append(rows, []string{l.AccountID, l.Type, l.Name, colorAmountFloat(stdout, l.CurrentBalance), l.Currency})
+					row := cells[i*5 : (i+1)*5]
+					row[0] = l.AccountID
+					row[1] = l.Type
+					row[2] = l.Name
+					row[3] = colorAmountFloatIf(useColor, l.CurrentBalance)
+					row[4] = l.Currency
 				}
 				renderTable(stdout, []string{"ACCOUNT", "TYPE", "NAME", "BALANCE", "CURRENCY"}, rows)
 			})

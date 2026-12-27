@@ -36,20 +36,24 @@ func newCategoriesCommand(ctx context.Context, state *runtimeState, stdout io.Wr
 				if verbose {
 					headers = []string{"ID", "NAME", "GROUP", "HIDDEN"}
 				}
-				rows := make([][]string, 0, len(categories))
-				for _, c := range categories {
-					group := "-"
-					if c.GroupName != nil {
-						group = *c.GroupName
-					}
+				colCount := len(headers)
+				rows, cells := newTableRows(len(categories), colCount)
+				for i := range categories {
+					c := &categories[i]
+					row := cells[i*colCount : (i+1)*colCount]
 					hidden := ""
 					if c.Hidden {
 						hidden = "yes"
 					}
 					if verbose {
-						rows = append(rows, []string{c.ID, c.Name, group, hidden})
+						row[0] = c.ID
+						row[1] = c.Name
+						row[2] = dashOr(c.GroupName)
+						row[3] = hidden
 					} else {
-						rows = append(rows, []string{c.Name, group, hidden})
+						row[0] = c.Name
+						row[1] = dashOr(c.GroupName)
+						row[2] = hidden
 					}
 				}
 				renderTable(stdout, headers, rows)
@@ -85,12 +89,16 @@ func newTagsCommand(ctx context.Context, state *runtimeState, stdout io.Writer) 
 				if verbose {
 					headers = []string{"ID", "NAME"}
 				}
-				rows := make([][]string, 0, len(tags))
-				for _, t := range tags {
+				colCount := len(headers)
+				rows, cells := newTableRows(len(tags), colCount)
+				for i := range tags {
+					t := &tags[i]
+					row := cells[i*colCount : (i+1)*colCount]
 					if verbose {
-						rows = append(rows, []string{t.ID, t.Name})
+						row[0] = t.ID
+						row[1] = t.Name
 					} else {
-						rows = append(rows, []string{t.Name})
+						row[0] = t.Name
 					}
 				}
 				renderTable(stdout, headers, rows)
@@ -121,14 +129,16 @@ func newItemsCommand(ctx context.Context, state *runtimeState, stdout io.Writer)
 				return err
 			}
 			return render(stdout, state, "items.list", map[string]any{"items": items}, func() {
-				rows := make([][]string, 0, len(items))
+				rows, cells := newTableRows(len(items), 6)
 				for i := range items {
 					item := &items[i]
-					alias := item.Alias
-					if alias == "" {
-						alias = "-"
-					}
-					rows = append(rows, []string{item.ID, item.Provider, item.InstitutionID, alias, item.Status, strings.Join(item.Products, ",")})
+					row := cells[i*6 : (i+1)*6]
+					row[0] = item.ID
+					row[1] = item.Provider
+					row[2] = item.InstitutionID
+					row[3] = dashOrString(item.Alias)
+					row[4] = item.Status
+					row[5] = strings.Join(item.Products, ",")
 				}
 				renderTable(stdout, []string{"ID", "PROVIDER", "INSTITUTION", "ALIAS", "STATUS", "PRODUCTS"}, rows)
 			})
@@ -149,11 +159,14 @@ func newItemsCommand(ctx context.Context, state *runtimeState, stdout io.Writer)
 				return err
 			}
 			return render(stdout, state, "items.get", map[string]any{"item": item}, func() {
-				alias := item.Alias
-				if alias == "" {
-					alias = "-"
-				}
-				renderTable(stdout, []string{"ID", "PROVIDER", "INSTITUTION", "ALIAS", "STATUS", "PRODUCTS"}, [][]string{{item.ID, item.Provider, item.InstitutionID, alias, item.Status, strings.Join(item.Products, ",")}})
+				rows, cells := newTableRows(1, 6)
+				cells[0] = item.ID
+				cells[1] = item.Provider
+				cells[2] = item.InstitutionID
+				cells[3] = dashOrString(item.Alias)
+				cells[4] = item.Status
+				cells[5] = strings.Join(item.Products, ",")
+				renderTable(stdout, []string{"ID", "PROVIDER", "INSTITUTION", "ALIAS", "STATUS", "PRODUCTS"}, rows)
 			})
 		},
 	})
@@ -222,21 +235,28 @@ func newRecurringCommand(ctx context.Context, state *runtimeState, stdout io.Wri
 				return err
 			}
 			return render(stdout, state, "recurring.list", map[string]any{"recurring": recurringItems}, func() {
+				useColor := supportsColor(stdout)
 				headers := []string{"MERCHANT", "AMOUNT", "FREQUENCY", "NEXT DATE"}
 				if verbose {
 					headers = []string{"ID", "ACCOUNT", "MERCHANT", "AMOUNT", "FREQUENCY", "NEXT DATE"}
 				}
-				rows := make([][]string, 0, len(recurringItems))
+				colCount := len(headers)
+				rows, cells := newTableRows(len(recurringItems), colCount)
 				for i := range recurringItems {
 					r := &recurringItems[i]
-					nextDate := "-"
-					if r.NextDate != nil {
-						nextDate = *r.NextDate
-					}
+					row := cells[i*colCount : (i+1)*colCount]
 					if verbose {
-						rows = append(rows, []string{r.ID, r.AccountID, r.MerchantName, colorAmount(stdout, r.AverageAmount), r.Frequency, nextDate})
+						row[0] = r.ID
+						row[1] = r.AccountID
+						row[2] = r.MerchantName
+						row[3] = colorAmountIf(useColor, r.AverageAmount)
+						row[4] = r.Frequency
+						row[5] = dashOr(r.NextDate)
 					} else {
-						rows = append(rows, []string{r.MerchantName, colorAmount(stdout, r.AverageAmount), r.Frequency, nextDate})
+						row[0] = r.MerchantName
+						row[1] = colorAmountIf(useColor, r.AverageAmount)
+						row[2] = r.Frequency
+						row[3] = dashOr(r.NextDate)
 					}
 				}
 				renderTable(stdout, headers, rows)

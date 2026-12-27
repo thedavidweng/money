@@ -2,6 +2,8 @@ package cli
 
 import (
 	"io"
+	"strconv"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/mattn/go-runewidth"
@@ -16,12 +18,18 @@ type tableModel struct {
 }
 
 func cellDisplayWidth(cell string) int {
-	if plainASCII(cell) {
-		return len(cell)
-	}
 	width := 0
 	for i := 0; i < len(cell); {
 		c := cell[i]
+		if c < 0x80 && c != 0x1b {
+			start := i
+			i++
+			for i < len(cell) && cell[i] < 0x80 && cell[i] != 0x1b {
+				i++
+			}
+			width += i - start
+			continue
+		}
 		if c == 0x1b && i+1 < len(cell) && cell[i+1] == '[' {
 			j := i + 2
 			for j < len(cell) {
@@ -43,15 +51,6 @@ func cellDisplayWidth(cell string) int {
 		i += size
 	}
 	return width
-}
-
-func plainASCII(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 || s[i] == 0x1b {
-			return false
-		}
-	}
-	return true
 }
 
 const (
@@ -91,13 +90,46 @@ func copyCentered(dst []byte, content string, width, contentWidth int) int {
 	return written
 }
 
+const maxPooledTableScratchBytes = 512 * 1024
+
+type tableScratch struct {
+	widths []int
+	out    []byte
+}
+
+var tableScratchPool sync.Pool
+
+func acquireTableScratch(widthCount int) *tableScratch {
+	scratch, ok := tableScratchPool.Get().(*tableScratch)
+	if !ok {
+		scratch = &tableScratch{}
+	}
+	if cap(scratch.widths) < widthCount {
+		scratch.widths = make([]int, widthCount)
+	} else {
+		scratch.widths = scratch.widths[:widthCount]
+	}
+	return scratch
+}
+
+func releaseTableScratch(scratch *tableScratch) {
+	widthBytes := cap(scratch.widths) * (strconv.IntSize / 8)
+	if widthBytes+cap(scratch.out) > maxPooledTableScratchBytes {
+		scratch.widths = nil
+		scratch.out = nil
+	}
+	tableScratchPool.Put(scratch)
+}
+
 func renderTableModel(w io.Writer, model tableModel) {
 	cols := len(model.headers)
 	if cols == 0 {
 		return
 	}
 
-	widthCache := make([]int, 2*cols+len(model.rows)*cols)
+	widthCount := 2*cols + len(model.rows)*cols
+	scratch := acquireTableScratch(widthCount)
+	widthCache := scratch.widths
 	widths := widthCache[:cols]
 	headerWidths := widthCache[cols : 2*cols]
 	rowWidths := widthCache[2*cols:]
@@ -124,7 +156,13 @@ func renderTableModel(w io.Writer, model tableModel) {
 		widthSum += width
 	}
 	lineBytes := widthSum + 3*cols
-	out := make([]byte, (len(model.rows)+2)*lineBytes+extraBytes)
+	outBytes := (len(model.rows)+2)*lineBytes + extraBytes
+	if cap(scratch.out) < outBytes {
+		scratch.out = make([]byte, outBytes)
+	} else {
+		scratch.out = scratch.out[:outBytes]
+	}
+	out := scratch.out
 	pos := 0
 	for i, header := range model.headers {
 		if i > 0 {
@@ -170,4 +208,5 @@ func renderTableModel(w io.Writer, model tableModel) {
 		pos++
 	}
 	_, _ = w.Write(out[:pos])
+	releaseTableScratch(scratch)
 }
