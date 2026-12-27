@@ -37,7 +37,7 @@ func (s *SQLiteStore) UpsertImportedTransactions(ctx context.Context, txs []core
 		}
 		positionsByKey, duplicateKeys := importDuplicatePositions(txs, positions)
 
-		if err := rawConn.Exec("BEGIN"); err != nil {
+		if err := rawConn.Exec("BEGIN IMMEDIATE"); err != nil {
 			return err
 		}
 		committed := false
