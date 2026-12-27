@@ -229,6 +229,7 @@ func decodeMonarchAccounts(decoder *json.Decoder, accounts *[]monarchAccount, in
 	for decoder.More() {
 		rows, account := growImportRow(*accounts)
 		*accounts = rows
+		*account = monarchAccount{}
 		if err := decoder.Decode(account); err != nil {
 			return err
 		}

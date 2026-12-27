@@ -126,6 +126,21 @@ func TestMonarchImporter_Import_RepeatedTransactionsUsesLastSection(t *testing.T
 	}
 }
 
+func TestParseMonarchPayload_RepeatedAccountsNullDoesNotReuseStaleRow(t *testing.T) {
+	input := `{"accounts":[{"id":"m_acc","name":"Bank","type":"CHECKING","subtype":"","balance":100,"currency":"USD"}],"accounts":[null],"transactions":[]}`
+
+	payload, err := parseMonarchPayload(strings.NewReader(input))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(payload.accounts) != 1 {
+		t.Fatalf("accounts decoded = %d, want 1", len(payload.accounts))
+	}
+	if payload.accounts[0].ID != "" || payload.accounts[0].Name != "" {
+		t.Fatalf("null account reused stale row: %#v", payload.accounts[0])
+	}
+}
+
 func TestMonarchImporter_Import_CategoryPointersRemainStableAcrossBatches(t *testing.T) {
 	var input strings.Builder
 	input.WriteString(`{"accounts":[{"id":"m_acc","name":"Bank","type":"CHECKING","subtype":"","balance":100,"currency":"USD"}],"transactions":[`)
