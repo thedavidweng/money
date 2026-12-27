@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.6.2](https://github.com/thedavidweng/money/compare/v0.6.1...v0.6.2) (2026-12-27)
+
+
+### Performance
+
+* add native SQLite store fast paths ([#104](https://github.com/thedavidweng/money/issues/104)) ([8a547a4](https://github.com/thedavidweng/money/commit/8a547a4a3060c048c1361c011c5d9fd461f36b38))
+* batch SnapTrade sync and pool signing ([#107](https://github.com/thedavidweng/money/issues/107)) ([d6b6850](https://github.com/thedavidweng/money/commit/d6b6850f5a0bef4151847550469c3ef352a85c91))
+* buffer local IDs and streamline imports ([#106](https://github.com/thedavidweng/money/issues/106)) ([12b9723](https://github.com/thedavidweng/money/commit/12b97231aa345a777c3197c05f6ba5353fee5275))
+* **cli:** pool table rendering scratch ([#103](https://github.com/thedavidweng/money/issues/103)) ([55ce00f](https://github.com/thedavidweng/money/commit/55ce00fe139a045dd51a14ccae93873528e2bd95))
+
 ## [0.6.1](https://github.com/thedavidweng/money/compare/v0.6.0...v0.6.1) (2026-12-26)
 
 
