@@ -376,7 +376,7 @@ func TestMonarchImporter_HashLongFieldsFlushScratch(t *testing.T) {
 		input.WriteString(strconv.FormatBool(mt.Pending))
 		sum := sha256.Sum256([]byte(input.String()))
 		want := hex.EncodeToString(sum[:])
-		if got := hasher.monarchRow(&mt); got != want {
+		if got := hasher.monarchRow(&mt, int64(mt.Amount*100)); got != want {
 			t.Errorf("size %d hash = %q, want %q", size, got, want)
 		}
 	}

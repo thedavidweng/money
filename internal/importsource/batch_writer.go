@@ -45,6 +45,13 @@ func (w *txBatchWriter) useBatchStore() bool {
 	return w.batchStore != nil
 }
 
+func (w *txBatchWriter) add(tx *core.Transaction, sourceRowHash string, rowNumber int) error {
+	if w.useBatchStore() {
+		return w.addBatch(tx, sourceRowHash, rowNumber)
+	}
+	return w.addSingular(*tx, sourceRowHash, rowNumber)
+}
+
 //nolint:gocritic // Copying keeps the escaping singular-store transaction out of the batch path.
 func (w *txBatchWriter) addSingular(tx core.Transaction, sourceRowHash string, rowNumber int) error {
 	inserted, possibleDuplicates, err := w.store.UpsertImportedTransaction(w.ctx, &tx, sourceRowHash)

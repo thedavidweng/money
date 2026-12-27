@@ -1,6 +1,8 @@
 package core
 
 import (
+	"math"
+	"sync"
 	"testing"
 )
 
@@ -18,6 +20,7 @@ func TestFormatMinorUnits(t *testing.T) {
 		{1, "USD", "0.01"},
 		{-1, "USD", "-0.01"},
 		{99999, "USD", "999.99"},
+		{math.MinInt64, "USD", "-92233720368547758.08"},
 	}
 	for _, tt := range tests {
 		got := FormatMinorUnits(tt.minor, tt.currency)
@@ -95,11 +98,18 @@ func TestNewLocalID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewLocalID: %v", err)
 	}
-	if len(id1) < 5 {
-		t.Errorf("NewLocalID too short: %q", id1)
-	}
 	if id1[:3] != "tx_" {
 		t.Errorf("NewLocalID prefix = %q, want tx_", id1[:3])
+	}
+	suffix := id1[3:]
+	if len(suffix) != 26 {
+		t.Errorf("NewLocalID suffix length = %d, want 26", len(suffix))
+	}
+	for _, r := range suffix {
+		if (r < 'a' || r > 'z') && (r < '2' || r > '7') {
+			t.Errorf("NewLocalID suffix %q is not lowercase base32", suffix)
+			break
+		}
 	}
 	id2, err := NewLocalID("tx_")
 	if err != nil {
@@ -107,6 +117,58 @@ func TestNewLocalID(t *testing.T) {
 	}
 	if id1 == id2 {
 		t.Errorf("NewLocalID produced duplicates: %q", id1)
+	}
+}
+
+func TestNewLocalIDConcurrent(t *testing.T) {
+	const goroutines = 8
+	const idsPerGoroutine = 128
+	ids := make(chan string, goroutines*idsPerGoroutine)
+	errs := make(chan error, goroutines)
+	var wg sync.WaitGroup
+	for range goroutines {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range idsPerGoroutine {
+				id, err := NewLocalID("tx_")
+				if err != nil {
+					errs <- err
+					return
+				}
+				ids <- id
+			}
+		}()
+	}
+	wg.Wait()
+	close(ids)
+	close(errs)
+	for err := range errs {
+		t.Fatalf("NewLocalID: %v", err)
+	}
+	seen := make(map[string]struct{}, goroutines*idsPerGoroutine)
+	for id := range ids {
+		if _, ok := seen[id]; ok {
+			t.Fatalf("NewLocalID produced duplicate %q", id)
+		}
+		seen[id] = struct{}{}
+	}
+}
+
+func TestParseUnsignedDecimalMinorUnitsFastPathNoAllocs(t *testing.T) {
+	total := int64(0)
+	allocs := testing.AllocsPerRun(1000, func() {
+		value, err := ParseUnsignedDecimalMinorUnits("1234567.89")
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += value
+	})
+	if total == 0 {
+		t.Fatal("parse result was not accumulated")
+	}
+	if allocs != 0 {
+		t.Fatalf("fast-path allocations = %v, want 0", allocs)
 	}
 }
 

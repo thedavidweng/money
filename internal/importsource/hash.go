@@ -85,7 +85,7 @@ func (h *rowHasher) csvRow(row []string) string {
 	return h.finish(16)
 }
 
-func (h *rowHasher) monarchRow(mt *monarchTransaction) string {
+func (h *rowHasher) monarchRow(mt *monarchTransaction, amountMinor int64) string {
 	h.reset()
 	h.writeString(mt.ID)
 	h.writeString("|")
@@ -93,7 +93,7 @@ func (h *rowHasher) monarchRow(mt *monarchTransaction) string {
 	h.writeString("|")
 	h.writeString(mt.Date)
 	h.writeString("|")
-	h.writeInt(int64(mt.Amount * 100))
+	h.writeInt(amountMinor)
 	h.writeString("|")
 	h.writeString(mt.Currency)
 	h.writeString("|")
@@ -110,5 +110,5 @@ func hashCSVRow(row []string) string {
 
 func hashMonarchRow(mt *monarchTransaction) string {
 	hasher := newRowHasher()
-	return hasher.monarchRow(mt)
+	return hasher.monarchRow(mt, int64(mt.Amount*100))
 }
