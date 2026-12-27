@@ -3,6 +3,7 @@ package providers
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 )
 
 // parallelMap runs fn for each input with at most workers concurrent calls and
@@ -30,48 +31,91 @@ func parallelMap[T, R any](ctx context.Context, workers int, inputs []T, fn func
 		return results, nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	results := make([]R, len(inputs))
-	errs := make([]error, len(inputs))
-	finished := make([]bool, len(inputs))
-	var once sync.Once
-	semaphore := make(chan struct{}, workers)
-	var wg sync.WaitGroup
-	for i := range inputs {
-		wg.Add(1)
-		go func(index int) {
-			defer wg.Done()
-			select {
-			case semaphore <- struct{}{}:
-			case <-ctx.Done():
-				return
-			}
-			defer func() { <-semaphore }()
-			result, err := fn(ctx, &inputs[index])
-			finished[index] = true
-			if err != nil {
-				errs[index] = err
-				once.Do(cancel)
-				return
-			}
-			results[index] = result
-		}(i)
+	state := &parallelMapState[T, R]{
+		ctx:     ctx,
+		cancel:  cancel,
+		inputs:  inputs,
+		fn:      fn,
+		results: make([]R, len(inputs)),
+		workers: workers,
 	}
-	wg.Wait()
+	state.wg.Add(workers)
+	state.next.Store(int64(workers))
+	for worker := 1; worker < workers; worker++ {
+		go parallelMapWorker(state, worker)
+	}
+	parallelMapWorker(state, 0)
+	state.wg.Wait()
 	// The returned error is the lowest-index failure, so error selection is
 	// deterministic and matches serial input-order semantics.
-	for i := range errs {
-		if errs[i] != nil {
-			return nil, errs[i]
+	for i := range state.errs {
+		if state.errs[i] != nil {
+			return nil, state.errs[i]
 		}
 	}
-	for i := range finished {
-		if !finished[i] {
-			return nil, ctx.Err()
+	if state.finished.Load() < int64(len(inputs)) {
+		return nil, ctx.Err()
+	}
+	return state.results, nil
+}
+
+type parallelMapState[T, R any] struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	inputs   []T
+	fn       func(context.Context, *T) (R, error)
+	results  []R
+	errs     []error
+	finished atomic.Int64
+	next     atomic.Int64
+	once     sync.Once
+	errOnce  sync.Once
+	wg       sync.WaitGroup
+	workers  int
+}
+
+func parallelMapWorker[T, R any](state *parallelMapState[T, R], worker int) {
+	defer state.wg.Done()
+	parallelMapRun(state, worker, false)
+	if len(state.inputs) <= state.workers {
+		return
+	}
+	for {
+		index := int(state.next.Add(1) - 1)
+		if index >= len(state.inputs) {
+			return
+		}
+		parallelMapRun(state, index, true)
+	}
+}
+
+func parallelMapRun[T, R any](state *parallelMapState[T, R], index int, respectCancellation bool) {
+	// The first worker-sized wave is already assigned when a failure can cancel
+	// the context; cancellation gates only queued indexes so concurrent failures
+	// keep deterministic lowest-index error selection.
+	if respectCancellation {
+		select {
+		case <-state.ctx.Done():
+			return
+		default:
 		}
 	}
-	return results, nil
+	result, err := state.fn(state.ctx, &state.inputs[index])
+	state.finished.Add(1)
+	if err != nil {
+		state.errOnce.Do(func() {
+			state.errs = make([]error, len(state.inputs))
+		})
+		state.errs[index] = err
+		state.once.Do(state.cancel)
+		return
+	}
+	state.results[index] = result
 }
 
 // providerFanoutWorkers bounds concurrent upstream API fan-out within one provider item.

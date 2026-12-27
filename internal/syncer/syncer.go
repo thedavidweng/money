@@ -190,29 +190,18 @@ func syncOne(ctx context.Context, target store.Store, registry Registry, linked 
 }
 
 func queryHoldingsAndLiabilities(ctx context.Context, holder providers.HoldingQuerier, liabilityQuerier providers.LiabilityQuerier, item *providers.ProviderItem) (providers.InvestmentHoldings, providers.Liabilities, error, error) {
-	holdingsResult := &holdingsQueryResult{}
 	liabilitiesResult := &liabilitiesQueryResult{}
 	var wg sync.WaitGroup
-	wg.Add(2)
-	go queryHoldings(ctx, holder, item, holdingsResult, &wg)
+	wg.Add(1)
 	go queryLiabilities(ctx, liabilityQuerier, item, liabilitiesResult, &wg)
+	holdings, holdingsErr := holder.QueryHoldings(ctx, item)
 	wg.Wait()
-	return holdingsResult.holdings, liabilitiesResult.liabilities, holdingsResult.err, liabilitiesResult.err
-}
-
-type holdingsQueryResult struct {
-	holdings providers.InvestmentHoldings
-	err      error
+	return holdings, liabilitiesResult.liabilities, holdingsErr, liabilitiesResult.err
 }
 
 type liabilitiesQueryResult struct {
 	liabilities providers.Liabilities
 	err         error
-}
-
-func queryHoldings(ctx context.Context, querier providers.HoldingQuerier, item *providers.ProviderItem, result *holdingsQueryResult, wg *sync.WaitGroup) {
-	defer wg.Done()
-	result.holdings, result.err = querier.QueryHoldings(ctx, item)
 }
 
 func queryLiabilities(ctx context.Context, querier providers.LiabilityQuerier, item *providers.ProviderItem, result *liabilitiesQueryResult, wg *sync.WaitGroup) {

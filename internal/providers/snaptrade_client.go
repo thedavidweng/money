@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net"
 	"net/http"
@@ -15,7 +16,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -42,6 +45,8 @@ type SnapTradeClient struct {
 	escapedUserSecret string
 	baseURL           string
 	httpClient        *http.Client
+	hmacInnerPad      [sha256.BlockSize]byte
+	hmacOuterPad      [sha256.BlockSize]byte
 	now               func() time.Time
 	sleep             func(context.Context, time.Duration) error
 }
@@ -67,11 +72,13 @@ func NewSnapTradeClient(cfg *SnapTradeClientConfig) (*SnapTradeClient, error) {
 		sleep = sleepWithContext
 	}
 	clientID := strings.TrimSpace(cfg.ClientID)
+	consumerKey := strings.TrimSpace(cfg.ConsumerKey)
 	userID := strings.TrimSpace(cfg.UserID)
 	userSecret := strings.TrimSpace(cfg.UserSecret)
+	hmacInnerPad, hmacOuterPad := snapTradeHMACKeyPads([]byte(consumerKey))
 	return &SnapTradeClient{
 		clientID:          clientID,
-		consumerKey:       strings.TrimSpace(cfg.ConsumerKey),
+		consumerKey:       consumerKey,
 		userID:            userID,
 		userSecret:        userSecret,
 		escapedClientID:   url.QueryEscape(clientID),
@@ -79,6 +86,8 @@ func NewSnapTradeClient(cfg *SnapTradeClientConfig) (*SnapTradeClient, error) {
 		escapedUserSecret: url.QueryEscape(userSecret),
 		baseURL:           baseURL,
 		httpClient:        httpClient,
+		hmacInnerPad:      hmacInnerPad,
+		hmacOuterPad:      hmacOuterPad,
 		now:               now,
 		sleep:             sleep,
 	}, nil
@@ -488,7 +497,7 @@ func (c *SnapTradeClient) doJSON(ctx context.Context, method, path string, extra
 		}
 		rawQuery := query.String()
 
-		signature, err := signSnapTradeRequest(c.consumerKey, body, path, rawQuery)
+		signature, err := signSnapTradeRequestWithPads(&c.hmacInnerPad, &c.hmacOuterPad, body, path, rawQuery)
 		if err != nil {
 			return err
 		}
@@ -569,15 +578,42 @@ func (e redactedSnapTradeNetworkError) Timeout() bool {
 
 func validateSnapTradeJSONEnd(decoder *json.Decoder, body io.Reader) error {
 	for _, reader := range []io.Reader{decoder.Buffered(), body} {
-		trailing, err := io.ReadAll(reader)
-		if err != nil {
+		if err := validateSnapTradeJSONTrailing(reader); err != nil {
 			return err
-		}
-		if len(bytes.TrimSpace(trailing)) != 0 {
-			return errors.New("unexpected data after JSON response")
 		}
 	}
 	return nil
+}
+
+func validateSnapTradeJSONTrailing(reader io.Reader) error {
+	var buf [64]byte
+	pending := 0
+	for {
+		n, readErr := reader.Read(buf[pending:])
+		total := pending + n
+		consumed := 0
+		for consumed < total {
+			r, size := utf8.DecodeRune(buf[consumed:total])
+			if r == utf8.RuneError && size == 1 && !utf8.FullRune(buf[consumed:total]) {
+				break
+			}
+			if !unicode.IsSpace(r) {
+				return errors.New("unexpected data after JSON response")
+			}
+			consumed += size
+		}
+		pending = total - consumed
+		copy(buf[:pending], buf[consumed:total])
+		if readErr == io.EOF {
+			if pending != 0 {
+				return errors.New("unexpected data after JSON response")
+			}
+			return nil
+		}
+		if readErr != nil {
+			return readErr
+		}
+	}
 }
 
 func redactSnapTradeSecrets(text string, secrets ...string) string {
@@ -626,18 +662,82 @@ type snapTradeSignaturePayload struct {
 	Query   string `json:"query"`
 }
 
+type snapTradeSignScratch struct {
+	canonical   []byte
+	encoded     [44]byte
+	innerPad    [sha256.BlockSize]byte
+	outerPad    [sha256.BlockSize]byte
+	innerDigest [sha256.Size]byte
+	digest      [sha256.Size]byte
+	innerHash   hash.Hash
+	outerHash   hash.Hash
+}
+
+var snapTradeSignScratchPool = sync.Pool{New: func() any {
+	return &snapTradeSignScratch{
+		canonical: make([]byte, 0, 256),
+		innerHash: sha256.New(),
+		outerHash: sha256.New(),
+	}
+}}
+
+func acquireSnapTradeSignScratch() *snapTradeSignScratch {
+	scratch, _ := snapTradeSignScratchPool.Get().(*snapTradeSignScratch)
+	return scratch
+}
+
 // signSnapTradeRequest signs {"content":...,"path":...,"query":...} using HMAC-SHA256
 // per https://docs.snaptrade.com/docs/request-signatures.
 func signSnapTradeRequest(consumerKey string, content any, path, query string) (string, error) {
-	canonical, err := marshalCanonicalJSON(snapTradeSignaturePayload{Content: content, Path: path, Query: query})
+	scratch := acquireSnapTradeSignScratch()
+	defer releaseSnapTradeSignScratch(scratch)
+	writeSnapTradeHMACKeyPads([]byte(consumerKey), &scratch.innerPad, &scratch.outerPad)
+	return signSnapTradeRequestWithScratch(scratch, &scratch.innerPad, &scratch.outerPad, content, path, query)
+}
+
+func signSnapTradeRequestWithPads(innerPad, outerPad *[sha256.BlockSize]byte, content any, path, query string) (string, error) {
+	scratch := acquireSnapTradeSignScratch()
+	defer releaseSnapTradeSignScratch(scratch)
+	return signSnapTradeRequestWithScratch(scratch, innerPad, outerPad, content, path, query)
+}
+
+func signSnapTradeRequestWithScratch(scratch *snapTradeSignScratch, innerPad, outerPad *[sha256.BlockSize]byte, content any, path, query string) (string, error) {
+	canonical, err := appendCanonicalSnapTradeSignature(scratch.canonical[:0], content, path, query)
 	if err != nil {
 		return "", err
 	}
-	signature := hmacSHA256Sum([]byte(consumerKey), canonical)
-	return base64.StdEncoding.EncodeToString(signature[:]), nil
+	scratch.canonical = canonical
+	signature := hmacSHA256SumWithPads(scratch, innerPad, outerPad, scratch.canonical)
+	base64.StdEncoding.Encode(scratch.encoded[:], signature[:])
+	return string(scratch.encoded[:]), nil
+}
+
+func releaseSnapTradeSignScratch(scratch *snapTradeSignScratch) {
+	clear(scratch.canonical[:cap(scratch.canonical)])
+	scratch.canonical = scratch.canonical[:0]
+	clear(scratch.encoded[:])
+	clear(scratch.innerPad[:])
+	clear(scratch.outerPad[:])
+	clear(scratch.innerDigest[:])
+	clear(scratch.digest[:])
+	scratch.innerHash.Reset()
+	scratch.outerHash.Reset()
+	snapTradeSignScratchPool.Put(scratch)
 }
 
 func hmacSHA256Sum(key, message []byte) [sha256.Size]byte {
+	scratch := acquireSnapTradeSignScratch()
+	defer releaseSnapTradeSignScratch(scratch)
+	writeSnapTradeHMACKeyPads(key, &scratch.innerPad, &scratch.outerPad)
+	return hmacSHA256SumWithPads(scratch, &scratch.innerPad, &scratch.outerPad, message)
+}
+
+func snapTradeHMACKeyPads(key []byte) (innerPad, outerPad [sha256.BlockSize]byte) {
+	writeSnapTradeHMACKeyPads(key, &innerPad, &outerPad)
+	return innerPad, outerPad
+}
+
+func writeSnapTradeHMACKeyPads(key []byte, innerPad, outerPad *[sha256.BlockSize]byte) {
 	var keyBlock [sha256.BlockSize]byte
 	if len(key) > sha256.BlockSize {
 		keyDigest := sha256.Sum256(key)
@@ -645,26 +745,40 @@ func hmacSHA256Sum(key, message []byte) [sha256.Size]byte {
 	} else {
 		copy(keyBlock[:], key)
 	}
-	var innerPad, outerPad [sha256.BlockSize]byte
 	for i := range keyBlock {
 		innerPad[i] = keyBlock[i] ^ 0x36
 		outerPad[i] = keyBlock[i] ^ 0x5c
 	}
-	innerHash := sha256.New()
-	innerHash.Write(innerPad[:])
-	innerHash.Write(message)
-	var innerDigest [sha256.Size]byte
-	innerHash.Sum(innerDigest[:0])
-	outerHash := sha256.New()
-	outerHash.Write(outerPad[:])
-	outerHash.Write(innerDigest[:])
-	var out [sha256.Size]byte
-	outerHash.Sum(out[:0])
-	return out
+}
+
+func hmacSHA256SumWithPads(scratch *snapTradeSignScratch, innerPad, outerPad *[sha256.BlockSize]byte, message []byte) [sha256.Size]byte {
+	scratch.innerHash.Reset()
+	scratch.innerHash.Write(innerPad[:])
+	scratch.innerHash.Write(message)
+	scratch.innerHash.Sum(scratch.innerDigest[:0])
+	scratch.outerHash.Reset()
+	scratch.outerHash.Write(outerPad[:])
+	scratch.outerHash.Write(scratch.innerDigest[:])
+	scratch.outerHash.Sum(scratch.digest[:0])
+	return scratch.digest
 }
 
 func marshalCanonicalJSON(v any) ([]byte, error) {
 	return appendCanonicalJSONValue(make([]byte, 0, 256), v)
+}
+
+func appendCanonicalSnapTradeSignature(dst []byte, content any, path, query string) ([]byte, error) {
+	dst = append(dst, `{"content":`...)
+	var err error
+	dst, err = appendCanonicalJSONValue(dst, content)
+	if err != nil {
+		return nil, err
+	}
+	dst = append(dst, `,"path":`...)
+	dst = appendCanonicalJSONString(dst, path)
+	dst = append(dst, `,"query":`...)
+	dst = appendCanonicalJSONString(dst, query)
+	return append(dst, '}'), nil
 }
 
 func appendCanonicalJSONValue(dst []byte, value any) ([]byte, error) {
@@ -672,17 +786,7 @@ func appendCanonicalJSONValue(dst []byte, value any) ([]byte, error) {
 	case nil:
 		return append(dst, "null"...), nil
 	case snapTradeSignaturePayload:
-		dst = append(dst, `{"content":`...)
-		var err error
-		dst, err = appendCanonicalJSONValue(dst, typed.Content)
-		if err != nil {
-			return nil, err
-		}
-		dst = append(dst, `,"path":`...)
-		dst = appendCanonicalJSONString(dst, typed.Path)
-		dst = append(dst, `,"query":`...)
-		dst = appendCanonicalJSONString(dst, typed.Query)
-		return append(dst, '}'), nil
+		return appendCanonicalSnapTradeSignature(dst, typed.Content, typed.Path, typed.Query)
 	case SnapTradeLoginRequest:
 		return appendCanonicalSnapTradeLogin(dst, typed), nil
 	case *SnapTradeLoginRequest:

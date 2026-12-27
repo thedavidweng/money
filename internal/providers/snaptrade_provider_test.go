@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -315,13 +316,15 @@ func TestSnapTradeProviderQueryTransactionsUsesDateRange(t *testing.T) {
 	}
 }
 
-func TestFetchSnapTradeTransactionsParallelBoundsWorkersAndPreservesOrder(t *testing.T) {
+func TestParallelMapSnapTradeFanoutBoundsWorkersAndPreservesOrder(t *testing.T) {
 	accounts := make([]SnapTradeAccount, 0, 10)
 	for i := 0; i < 10; i++ {
 		accounts = append(accounts, SnapTradeAccount{ID: fmt.Sprintf("acct_%d", i), Currency: "USD"})
 	}
 	client := &trackingSnapTradeClient{}
-	results, err := fetchSnapTradeTransactionsParallel(context.Background(), client, accounts, "2026-12-01", "2026-12-19")
+	results, err := parallelMap(context.Background(), providerFanoutWorkers(len(accounts)), accounts, func(ctx context.Context, acct *SnapTradeAccount) ([]SnapTradeTransaction, error) {
+		return client.ListTransactions(ctx, acct.ID, "2026-12-01", "2026-12-19")
+	})
 	if err != nil {
 		t.Fatalf("fetch transactions: %v", err)
 	}
@@ -338,7 +341,7 @@ func TestFetchSnapTradeTransactionsParallelBoundsWorkersAndPreservesOrder(t *tes
 	}
 }
 
-func TestFetchSnapTradeTransactionsParallelReturnsLowestIndexError(t *testing.T) {
+func TestParallelMapSnapTradeFanoutReturnsLowestIndexError(t *testing.T) {
 	errFirst := errors.New("first account failed")
 	errSecond := errors.New("second account failed")
 	accounts := []SnapTradeAccount{
@@ -348,12 +351,15 @@ func TestFetchSnapTradeTransactionsParallelReturnsLowestIndexError(t *testing.T)
 		"acct_1": errFirst,
 		"acct_2": errSecond,
 	}}
-	if _, err := fetchSnapTradeTransactionsParallel(context.Background(), client, accounts, "", ""); !errors.Is(err, errFirst) {
+	_, err := parallelMap(context.Background(), providerFanoutWorkers(len(accounts)), accounts, func(ctx context.Context, acct *SnapTradeAccount) ([]SnapTradeTransaction, error) {
+		return client.ListTransactions(ctx, acct.ID, "", "")
+	})
+	if !errors.Is(err, errFirst) {
 		t.Fatalf("error = %v, want lowest-index error %v", err, errFirst)
 	}
 }
 
-func TestSnapTradeProviderSyncKeepsAccountBatchesIndependent(t *testing.T) {
+func TestSnapTradeProviderSyncWritesTransactionsInSingleBatch(t *testing.T) {
 	client := &fakeSnapTradeClient{
 		accounts: []SnapTradeAccount{{ID: "acc_1", Currency: "USD"}, {ID: "acc_2", Currency: "USD"}},
 		txByAccount: map[string][]SnapTradeTransaction{
@@ -362,34 +368,21 @@ func TestSnapTradeProviderSyncKeepsAccountBatchesIndependent(t *testing.T) {
 		},
 	}
 	provider := snapTradeProvider{client: client}
-	sink := &failSecondBatchSink{err: errors.New("second batch failed")}
+	sink := &batchRecordingSyncSink{}
 
-	_, err := provider.Sync(context.Background(), &ProviderItem{ID: "pi_1", EncryptedAccessToken: []byte("token")}, sink)
-	if err == nil || !strings.Contains(err.Error(), "second batch failed") {
-		t.Fatalf("sync error = %v", err)
+	result, err := provider.Sync(context.Background(), &ProviderItem{ID: "pi_1", EncryptedAccessToken: []byte("token")}, sink)
+	if err != nil {
+		t.Fatalf("sync: %v", err)
 	}
-	if len(sink.transactions) != 1 || sink.transactions[0].ProviderTransactionID != "tx_1" {
-		t.Fatalf("first account batch was not preserved: %#v", sink.transactions)
+	if result.TransactionsAdded != 2 {
+		t.Fatalf("result = %#v", result)
 	}
-}
-
-type failSecondBatchSink struct {
-	recordingSyncSink
-	calls int
-	err   error
-}
-
-func (s *failSecondBatchSink) UpsertTransactions(ctx context.Context, transactions []Transaction) error {
-	s.calls++
-	if s.calls == 2 {
-		return s.err
+	if len(sink.batches) != 1 || len(sink.batches[0]) != 2 {
+		t.Fatalf("batches = %#v", sink.batches)
 	}
-	for i := range transactions {
-		if err := s.UpsertTransaction(ctx, &transactions[i]); err != nil {
-			return err
-		}
+	if sink.batches[0][0].ProviderTransactionID != "tx_1" || sink.batches[0][1].ProviderTransactionID != "tx_2" {
+		t.Fatalf("batch = %#v", sink.batches[0])
 	}
-	return nil
 }
 
 func TestSnapTradeTransactionsWithoutIDsRemainDistinct(t *testing.T) {
@@ -515,6 +508,40 @@ func TestSnapTradeClientRejectsTrailingJSON(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateSnapTradeJSONTrailingAcceptsSplitUTF8Whitespace(t *testing.T) {
+	trailing := []byte(" \u0085\u3000\u2028\n")
+	for _, chunkSize := range []int{1, 2, 3, 4, 64} {
+		reader := &fixedChunkReader{data: trailing, chunkSize: chunkSize}
+		if err := validateSnapTradeJSONTrailing(reader); err != nil {
+			t.Fatalf("chunk size %d: %v", chunkSize, err)
+		}
+	}
+	if err := validateSnapTradeJSONTrailing(&fixedChunkReader{data: []byte{0xE3, 0x81}, chunkSize: 1}); err == nil {
+		t.Fatal("expected error for incomplete UTF-8 sequence")
+	}
+}
+
+type fixedChunkReader struct {
+	data      []byte
+	chunkSize int
+}
+
+func (r *fixedChunkReader) Read(dst []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := r.chunkSize
+	if len(dst) < n {
+		n = len(dst)
+	}
+	if len(r.data) < n {
+		n = len(r.data)
+	}
+	copy(dst, r.data[:n])
+	r.data = r.data[n:]
+	return n, nil
 }
 
 func TestSnapTradeErrorsRedactUserSecret(t *testing.T) {

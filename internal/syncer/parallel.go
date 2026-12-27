@@ -14,11 +14,7 @@ const maxParallelItems = 8
 // results in exact input order. A single item runs serially.
 func syncItemsParallel(ctx context.Context, target store.Store, registry Registry, items []store.LinkedItem, startDate, endDate string) []ItemResult {
 	results := make([]ItemResult, len(items))
-	workers := len(items)
-	if workers > maxParallelItems {
-		workers = maxParallelItems
-	}
-	if workers <= 1 {
+	if len(items) <= 1 {
 		for i := range items {
 			results[i] = syncOne(ctx, target, registry, &items[i], startDate, endDate, nil, 0)
 		}
@@ -28,21 +24,25 @@ func syncItemsParallel(ctx context.Context, target store.Store, registry Registr
 	order := newSecurityWriteOrder(len(items))
 	var wg sync.WaitGroup
 	if len(items) <= maxParallelItems {
-		wg.Add(len(items))
-		for i := range items {
+		wg.Add(len(items) - 1)
+		for i := 1; i < len(items); i++ {
 			go syncItemWorker(ctx, target, registry, items, results, startDate, endDate, i, order, &wg)
 		}
-	} else {
-		jobs := make(chan int)
-		wg.Add(workers)
-		for range workers {
-			go syncItemWorkerPool(ctx, target, registry, items, results, startDate, endDate, jobs, order, &wg)
-		}
-		for i := range items {
-			jobs <- i
-		}
-		close(jobs)
+		results[0] = syncOne(ctx, target, registry, &items[0], startDate, endDate, order, 0)
+		wg.Wait()
+		return results
 	}
+
+	jobs := make(chan int, len(items))
+	for i := range items {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Add(maxParallelItems - 1)
+	for range maxParallelItems - 1 {
+		go syncItemWorkerPool(ctx, target, registry, items, results, startDate, endDate, jobs, order, &wg)
+	}
+	syncItemJobs(ctx, target, registry, items, results, startDate, endDate, jobs, order)
 	wg.Wait()
 	return results
 }
@@ -54,6 +54,10 @@ func syncItemWorker(ctx context.Context, target store.Store, registry Registry, 
 
 func syncItemWorkerPool(ctx context.Context, target store.Store, registry Registry, items []store.LinkedItem, results []ItemResult, startDate, endDate string, jobs <-chan int, order *securityWriteOrder, wg *sync.WaitGroup) {
 	defer wg.Done()
+	syncItemJobs(ctx, target, registry, items, results, startDate, endDate, jobs, order)
+}
+
+func syncItemJobs(ctx context.Context, target store.Store, registry Registry, items []store.LinkedItem, results []ItemResult, startDate, endDate string, jobs <-chan int, order *securityWriteOrder) {
 	for index := range jobs {
 		results[index] = syncOne(ctx, target, registry, &items[index], startDate, endDate, order, index)
 	}
