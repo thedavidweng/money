@@ -198,24 +198,20 @@ func (p bridgeProvider) Sync(ctx context.Context, item *ProviderItem, sink SyncS
 		return SyncResult{}, err
 	}
 	nextCursor := item.TransactionCursor
-	_, useBatch := sink.(batchTransactionSink)
-	var mapped []Transaction
-	if useBatch {
-		mapped = make([]Transaction, 0, len(transactions))
-	}
+	mapped := make([]Transaction, 0, len(transactions))
 	flushMapped := func() error {
 		if len(mapped) == 0 {
 			return nil
 		}
-		flushing := mapped
-		mapped = nil
-		if err := UpsertTransactions(ctx, sink, flushing); err != nil {
+		count := len(mapped)
+		if err := UpsertTransactions(ctx, sink, mapped); err != nil {
 			return err
 		}
+		mapped = nil
 		if item.TransactionCursor == "" {
-			result.TransactionsAdded += len(flushing)
+			result.TransactionsAdded += count
 		} else {
-			result.TransactionsModified += len(flushing)
+			result.TransactionsModified += count
 		}
 		return nil
 	}
@@ -225,10 +221,8 @@ func (p bridgeProvider) Sync(ctx context.Context, item *ProviderItem, sink SyncS
 			nextCursor = transaction.UpdatedAt
 		}
 		if transaction.Deleted {
-			if useBatch {
-				if err := flushMapped(); err != nil {
-					return SyncResult{}, err
-				}
+			if err := flushMapped(); err != nil {
+				return SyncResult{}, err
 			}
 			if err := sink.MarkTransactionRemoved(ctx, item.ID, transaction.ID); err != nil {
 				return SyncResult{}, err
@@ -236,24 +230,10 @@ func (p bridgeProvider) Sync(ctx context.Context, item *ProviderItem, sink SyncS
 			result.TransactionsRemoved++
 			continue
 		}
-		if useBatch {
-			mapped = append(mapped, mapBridgeSyncTransaction(item.ID, transaction))
-			continue
-		}
-		txn := mapBridgeSyncTransaction(item.ID, transaction)
-		if err := sink.UpsertTransaction(ctx, &txn); err != nil {
-			return SyncResult{}, err
-		}
-		if item.TransactionCursor == "" {
-			result.TransactionsAdded++
-		} else {
-			result.TransactionsModified++
-		}
+		mapped = append(mapped, mapBridgeSyncTransaction(item.ID, transaction))
 	}
-	if useBatch {
-		if err := flushMapped(); err != nil {
-			return SyncResult{}, err
-		}
+	if err := flushMapped(); err != nil {
+		return SyncResult{}, err
 	}
 	result.NextTransactionCursor = nextCursor
 	return result, nil
