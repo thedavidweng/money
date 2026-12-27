@@ -333,40 +333,44 @@ func (s *SQLiteStore) changedProviderTransactions(ctx context.Context, transacti
 			for start := 0; start < len(indexes); start += chunkSize {
 				end := min(start+chunkSize, len(indexes))
 				chunk := indexes[start:end]
-				stmt, err := s.nativeStmt(rawConn, "provider-transactions", len(chunk), providerTransactionLookupSQL)
+				err := func() error {
+					stmt, err := s.nativeStmt(rawConn, "provider-transactions", len(chunk), providerTransactionLookupSQL)
+					if err != nil {
+						return err
+					}
+					defer func() { _ = stmt.Reset() }()
+					if err := stmt.Reset(); err != nil {
+						return err
+					}
+					param := 1
+					for _, index := range chunk {
+						transaction := &transactions[index]
+						if err := stmt.BindText(param, transaction.ProviderItemID); err != nil {
+							return err
+						}
+						param++
+						if err := stmt.BindText(param, transaction.ProviderTransactionID); err != nil {
+							return err
+						}
+						param++
+					}
+					var row existingProviderTransactionRow
+					for stmt.Step() {
+						row = existingProviderTransactionRow{}
+						scanNativeProviderTransactionRow(stmt, &row)
+						if row.ord < 0 || row.ord >= len(chunk) {
+							return fmt.Errorf("provider transaction lookup returned invalid ordinal %d", row.ord)
+						}
+						index := chunk[row.ord]
+						transaction := &transactions[index]
+						accountID := accountIDs[providerAccountKey{transaction.ProviderItemID, transaction.ProviderAccountID}]
+						if row.unchanged(transaction, accountID) {
+							changed[index] = false
+						}
+					}
+					return stmt.Err()
+				}()
 				if err != nil {
-					return err
-				}
-				if err := stmt.Reset(); err != nil {
-					return err
-				}
-				param := 1
-				for _, index := range chunk {
-					transaction := &transactions[index]
-					if err := stmt.BindText(param, transaction.ProviderItemID); err != nil {
-						return err
-					}
-					param++
-					if err := stmt.BindText(param, transaction.ProviderTransactionID); err != nil {
-						return err
-					}
-					param++
-				}
-				var row existingProviderTransactionRow
-				for stmt.Step() {
-					row = existingProviderTransactionRow{}
-					scanNativeProviderTransactionRow(stmt, &row)
-					if row.ord < 0 || row.ord >= len(chunk) {
-						return fmt.Errorf("provider transaction lookup returned invalid ordinal %d", row.ord)
-					}
-					index := chunk[row.ord]
-					transaction := &transactions[index]
-					accountID := accountIDs[providerAccountKey{transaction.ProviderItemID, transaction.ProviderAccountID}]
-					if row.unchanged(transaction, accountID) {
-						changed[index] = false
-					}
-				}
-				if err := stmt.Err(); err != nil {
 					return err
 				}
 			}
@@ -377,6 +381,7 @@ func (s *SQLiteStore) changedProviderTransactions(ctx context.Context, transacti
 		if err != nil {
 			return err
 		}
+		defer func() { _ = itemScanStmt.Reset() }()
 		var row existingProviderTransactionRow
 		for _, itemID := range itemOrder {
 			positions := positionsByItem[itemID]

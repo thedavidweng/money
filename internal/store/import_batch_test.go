@@ -194,3 +194,25 @@ func TestMigrationChecksumNormalizesLineEndings(t *testing.T) {
 		t.Fatal("migration checksum differs for CRLF and LF SQL")
 	}
 }
+
+func TestSQLiteStoreUpsertImportedTransactionsBatchRollsBackEarlierChunksOnError(t *testing.T) {
+	ctx := context.Background()
+	db, err := OpenDemo(ctx)
+	if err != nil {
+		t.Fatalf("open demo: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	txs, hashes := batchImportFixture("batch_import_rollback", importInsertChunkSize+1)
+	txs[importInsertChunkSize].ID = txs[0].ID
+	if _, _, err := db.UpsertImportedTransactions(ctx, txs, hashes); err == nil {
+		t.Fatal("expected duplicate transaction ID error")
+	}
+	var count int
+	if err := db.db.QueryRowContext(ctx, `SELECT count(*) FROM transactions WHERE import_batch_id = 'batch_import_rollback'`).Scan(&count); err != nil {
+		t.Fatalf("count imported rows: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("imported rows = %d, want 0 after rollback", count)
+	}
+}

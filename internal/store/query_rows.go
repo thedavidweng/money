@@ -1,9 +1,12 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 
+	"github.com/ncruces/go-sqlite3"
+	sqlitedriver "github.com/ncruces/go-sqlite3/driver"
 	"github.com/thedavidweng/money/internal/core"
 )
 
@@ -34,36 +37,126 @@ func scanAccountRow(row rowScanner) (core.Account, error) {
 	return account, nil
 }
 
-func scanTransactionRow(row rowScanner) (core.Transaction, error) {
-	var tx core.Transaction
-	var authorizedDate, datetimeValue, authorizedDatetime sql.NullString
-	var categoryID, categoryName, providerCategory, providerSubcategory sql.NullString
-	var note, recurringID sql.NullString
-	var provider, providerItemID, providerExternalItemID, institutionID, providerAccountID, providerTransactionID sql.NullString
-	var importSourceID, importBatchID sql.NullString
-	if err := row.Scan(
-		&tx.ID, &tx.AccountID, &tx.Date, &authorizedDate, &datetimeValue, &authorizedDatetime,
-		&tx.AmountMinorUnits, &tx.Currency, &tx.Name, &tx.MerchantName,
-		&categoryID, &categoryName, &tx.CategorySource, &providerCategory, &providerSubcategory,
-		&tx.Pending, &tx.Removed, &tx.NeedsReview, &note, &recurringID, &tx.LastChangedAt,
-		&tx.Source.Kind, &provider, &providerItemID, &providerExternalItemID,
-		&institutionID, &providerAccountID, &providerTransactionID,
-		&importSourceID, &importBatchID, &tx.AccountName,
-	); err != nil {
-		return core.Transaction{}, err
+func (s *SQLiteStore) withRawSQLiteConn(ctx context.Context, fn func(*sqlite3.Conn) error) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
 	}
-	tx.AuthorizedDate = stringPtr(authorizedDate)
-	tx.Datetime = stringPtr(datetimeValue)
-	tx.AuthorizedDatetime = stringPtr(authorizedDatetime)
+	rawErr := conn.Raw(func(driverConn any) error {
+		rawDriverConn, ok := driverConn.(sqlitedriver.Conn)
+		if !ok {
+			return errRawSQLiteScanUnsupported
+		}
+		rawConn := rawDriverConn.Raw()
+		oldInterrupt := rawConn.SetInterrupt(ctx)
+		defer rawConn.SetInterrupt(oldInterrupt)
+		return fn(rawConn)
+	})
+	connErr := conn.Close()
+	if rawErr != nil {
+		return rawErr
+	}
+	return connErr
+}
+
+type nativeBinder struct {
+	stmt  *sqlite3.Stmt
+	param int
+	err   error
+}
+
+func (binder *nativeBinder) text(value string) {
+	if binder.err != nil {
+		return
+	}
+	binder.err = binder.stmt.BindText(binder.param, value)
+	binder.param++
+}
+
+func (binder *nativeBinder) int64(value int64) {
+	if binder.err != nil {
+		return
+	}
+	binder.err = binder.stmt.BindInt64(binder.param, value)
+	binder.param++
+}
+
+func (binder *nativeBinder) null() {
+	if binder.err != nil {
+		return
+	}
+	binder.err = binder.stmt.BindNull(binder.param)
+	binder.param++
+}
+
+func (binder *nativeBinder) optionalText(value string) {
+	if value == "" {
+		binder.null()
+		return
+	}
+	binder.text(value)
+}
+
+func (binder *nativeBinder) optionalStringPtr(value *string) {
+	if value == nil || *value == "" {
+		binder.null()
+		return
+	}
+	binder.text(*value)
+}
+
+func nativeText(stmt *sqlite3.Stmt, col int, interned map[string]string) string {
+	return internRawString(interned, stmt.ColumnRawText(col))
+}
+
+func nativeTextPtr(stmt *sqlite3.Stmt, col int, interned map[string]string) *string {
+	if stmt.ColumnType(col) == sqlite3.NULL {
+		return nil
+	}
+	value := nativeText(stmt, col, interned)
+	if value == "" {
+		return nil
+	}
+	return &value
+}
+
+func scanNativeTransactionRow(stmt *sqlite3.Stmt, interned map[string]string) core.Transaction {
+	var tx core.Transaction
+	tx.ID = nativeText(stmt, 0, interned)
+	tx.AccountID = nativeText(stmt, 1, interned)
+	tx.Date = nativeText(stmt, 2, interned)
+	tx.AuthorizedDate = nativeTextPtr(stmt, 3, interned)
+	tx.Datetime = nativeTextPtr(stmt, 4, interned)
+	tx.AuthorizedDatetime = nativeTextPtr(stmt, 5, interned)
+	tx.AmountMinorUnits = stmt.ColumnInt64(6)
+	tx.Currency = nativeText(stmt, 7, interned)
+	tx.Name = nativeText(stmt, 8, interned)
+	tx.MerchantName = nativeText(stmt, 9, interned)
+	tx.CategoryID = nativeTextPtr(stmt, 10, interned)
+	tx.CategoryName = nativeTextPtr(stmt, 11, interned)
+	tx.CategorySource = nativeText(stmt, 12, interned)
+	tx.ProviderCategory = nativeTextPtr(stmt, 13, interned)
+	tx.ProviderSubcategory = nativeTextPtr(stmt, 14, interned)
+	tx.Pending = stmt.ColumnInt64(15) != 0
+	tx.Removed = stmt.ColumnInt64(16) != 0
+	tx.NeedsReview = stmt.ColumnInt64(17) != 0
+	tx.Note = nativeTextPtr(stmt, 18, interned)
+	tx.RecurringTransactionID = nativeTextPtr(stmt, 19, interned)
+	tx.LastChangedAt = nativeText(stmt, 20, interned)
 	tx.Amount = core.FormatMinorUnits(tx.AmountMinorUnits, tx.Currency)
-	tx.CategoryID = stringPtr(categoryID)
-	tx.CategoryName = stringPtr(categoryName)
-	tx.ProviderCategory = stringPtr(providerCategory)
-	tx.ProviderSubcategory = stringPtr(providerSubcategory)
-	tx.Note = stringPtr(note)
-	tx.RecurringTransactionID = stringPtr(recurringID)
-	tx.Source = source(tx.Source.Kind, provider, providerItemID, providerExternalItemID, institutionID, providerAccountID, providerTransactionID, importSourceID, importBatchID)
-	return tx, nil
+	tx.Source = core.Source{
+		Kind:                   nativeText(stmt, 21, interned),
+		Provider:               nativeTextPtr(stmt, 22, interned),
+		ProviderItemID:         nativeTextPtr(stmt, 23, interned),
+		ProviderExternalItemID: nativeTextPtr(stmt, 24, interned),
+		InstitutionID:          nativeTextPtr(stmt, 25, interned),
+		ProviderAccountID:      nativeTextPtr(stmt, 26, interned),
+		ProviderTransactionID:  nativeTextPtr(stmt, 27, interned),
+		ImportSourceID:         nativeTextPtr(stmt, 28, interned),
+		ImportBatchID:          nativeTextPtr(stmt, 29, interned),
+	}
+	tx.AccountName = nativeText(stmt, 30, interned)
+	return tx
 }
 
 func scanLinkedItemRow(row rowScanner) (LinkedItem, error) {
@@ -249,20 +342,6 @@ func (interner *argInterner) int64Arg(value int64) any {
 
 func (interner *argInterner) intArg(value int) any {
 	return interner.int64Arg(int64(value))
-}
-
-func (interner *argInterner) nullStringValue(value string) any {
-	if value == "" {
-		return nil
-	}
-	return interner.stringArg(value)
-}
-
-func (interner *argInterner) nullStringPtrValue(value *string) any {
-	if value == nil || *value == "" {
-		return nil
-	}
-	return interner.stringArg(*value)
 }
 
 func (interner *argInterner) stringPtrValue(value *string) any {

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ncruces/go-sqlite3"
 	"github.com/thedavidweng/money/internal/core"
 )
 
@@ -26,66 +27,77 @@ func (s *SQLiteStore) UpsertImportedTransactions(ctx context.Context, txs []core
 		return inserted, possibleDuplicates, nil
 	}
 
-	interner := newArgInterner(len(txs) * 2)
-	positions, err := s.filterExistingImportedTransactions(ctx, txs, sourceRowHashes, interner)
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(positions) == 0 {
-		return inserted, possibleDuplicates, nil
-	}
-	for _, rows := range s.stmts.chunkSizeList(len(positions), importInsertChunkSize) {
-		if _, err := s.cachedStmt(ctx, "import-insert", rows, importedTransactionInsertSQL); err != nil {
-			return nil, nil, err
-		}
-	}
-	duplicateKeys := distinctImportDuplicateKeys(txs, positions)
-	for _, rows := range s.stmts.chunkSizeList(len(duplicateKeys), 250) {
-		if _, err := s.cachedStmt(ctx, "import-duplicates", rows, importDuplicateLookupSQL); err != nil {
-			return nil, nil, err
-		}
-	}
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if err := lookupImportedPossibleDuplicates(ctx, s, tx, txs, positions, duplicateKeys, possibleDuplicates, interner); err != nil {
-		return nil, nil, err
-	}
-	appendInputImportDuplicates(txs, positions, possibleDuplicates)
-	now := time.Now().UTC().Format(time.RFC3339)
-	args := make([]any, 0, min(len(positions), importInsertChunkSize)*20)
-	for start := 0; start < len(positions); start += importInsertChunkSize {
-		end := min(start+importInsertChunkSize, len(positions))
-		chunk := positions[start:end]
-		args = args[:0]
-		for _, position := range chunk {
-			args = importedTransactionArgs(args, &txs[position], sourceRowHashes[position], now, interner)
-		}
-		stmt, err := s.txStmt(ctx, tx, "import-insert", len(chunk), importedTransactionInsertSQL)
+	err = s.withRawSQLiteConn(ctx, func(rawConn *sqlite3.Conn) error {
+		positions, err := s.filterExistingImportedTransactions(rawConn, txs, sourceRowHashes)
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
-		if _, err := stmt.ExecContext(ctx, args...); err != nil {
-			_ = stmt.Close()
-			return nil, nil, err
+		if len(positions) == 0 {
+			return nil
 		}
-		if err := stmt.Close(); err != nil {
-			return nil, nil, err
+		positionsByKey, duplicateKeys := importDuplicatePositions(txs, positions)
+
+		if err := rawConn.Exec("BEGIN"); err != nil {
+			return err
 		}
-	}
-	for _, position := range positions {
-		inserted[position] = true
-	}
-	if err := tx.Commit(); err != nil {
+		committed := false
+		defer func() {
+			if !committed {
+				rollbackNativeTransaction(rawConn)
+			}
+		}()
+		if err := lookupImportedPossibleDuplicates(rawConn, s, txs, positionsByKey, duplicateKeys, possibleDuplicates); err != nil {
+			return err
+		}
+		appendInputImportDuplicates(txs, positionsByKey, possibleDuplicates)
+		now := time.Now().UTC().Format(time.RFC3339)
+		for start := 0; start < len(positions); start += importInsertChunkSize {
+			end := min(start+importInsertChunkSize, len(positions))
+			chunk := positions[start:end]
+			err := func() error {
+				stmt, err := s.nativeStmt(rawConn, "import-insert", len(chunk), importedTransactionInsertSQL)
+				if err != nil {
+					return err
+				}
+				defer func() { _ = stmt.Reset() }()
+				if err := stmt.Reset(); err != nil {
+					return err
+				}
+				for rowIndex, position := range chunk {
+					binder := nativeBinder{stmt: stmt, param: rowIndex*20 + 1}
+					bindImportedTransaction(&binder, &txs[position], sourceRowHashes[position], now)
+					if binder.err != nil {
+						return binder.err
+					}
+				}
+				return stmt.Exec()
+			}()
+			if err != nil {
+				return err
+			}
+		}
+		for _, position := range positions {
+			inserted[position] = true
+		}
+		if err := rawConn.Exec("COMMIT"); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	})
+	if err != nil {
 		return nil, nil, err
 	}
 	return inserted, possibleDuplicates, nil
 }
 
-func (s *SQLiteStore) filterExistingImportedTransactions(ctx context.Context, txs []core.Transaction, sourceRowHashes []string, interner *argInterner) ([]int, error) {
+func rollbackNativeTransaction(rawConn *sqlite3.Conn) {
+	oldInterrupt := rawConn.SetInterrupt(context.Background())
+	defer rawConn.SetInterrupt(oldInterrupt)
+	_ = rawConn.Exec("ROLLBACK")
+}
+
+func (s *SQLiteStore) filterExistingImportedTransactions(rawConn *sqlite3.Conn, txs []core.Transaction, sourceRowHashes []string) ([]int, error) {
 	type hashKey struct {
 		source string
 		batch  string
@@ -126,32 +138,31 @@ func (s *SQLiteStore) filterExistingImportedTransactions(ctx context.Context, tx
 		for start := 0; start < len(hashes); start += 250 {
 			end := min(start+250, len(hashes))
 			chunk := hashes[start:end]
-			args := make([]any, 0, len(chunk)+2)
-			args = append(args, interner.stringArg(group.source), interner.stringArg(group.batch))
-			for _, hash := range chunk {
-				args = append(args, interner.stringArg(hash))
-			}
-			stmt, err := s.cachedStmt(ctx, "import-hashes", len(chunk), importHashLookupSQL)
-			if err != nil {
-				return nil, err
-			}
-			rows, err := stmt.QueryContext(ctx, args...)
-			if err != nil {
-				return nil, err
-			}
-			for rows.Next() {
-				var hash string
-				if err := rows.Scan(&hash); err != nil {
-					_ = rows.Close()
-					return nil, err
+			err := func() error {
+				stmt, err := s.nativeStmt(rawConn, "import-hashes", len(chunk), s.importHashLookupSQL)
+				if err != nil {
+					return err
 				}
-				existing[hashKey{group.source, group.batch, hash}] = true
-			}
-			if err := rows.Err(); err != nil {
-				_ = rows.Close()
-				return nil, err
-			}
-			if err := rows.Close(); err != nil {
+				defer func() { _ = stmt.Reset() }()
+				if err := stmt.Reset(); err != nil {
+					return err
+				}
+				binder := nativeBinder{stmt: stmt, param: 1}
+				binder.text(group.source)
+				binder.text(group.batch)
+				for _, hash := range chunk {
+					binder.text(hash)
+				}
+				if binder.err != nil {
+					return binder.err
+				}
+				for stmt.Step() {
+					hash := string(stmt.ColumnRawText(0))
+					existing[hashKey{group.source, group.batch, hash}] = true
+				}
+				return stmt.Err()
+			}()
+			if err != nil {
 				return nil, err
 			}
 		}
@@ -171,12 +182,8 @@ func (s *SQLiteStore) filterExistingImportedTransactions(ctx context.Context, tx
 	return positions, nil
 }
 
-func importHashLookupSQL(count int) string {
-	placeholders := make([]string, count)
-	for i := range placeholders {
-		placeholders[i] = "?"
-	}
-	return `SELECT source_row_hash FROM transactions WHERE import_source_id = ? AND import_batch_id = ? AND source_row_hash IN (` + strings.Join(placeholders, ",") + `)`
+func (s *SQLiteStore) importHashLookupSQL(count int) string {
+	return `SELECT source_row_hash FROM transactions WHERE import_source_id = ? AND import_batch_id = ? AND source_row_hash IN (` + s.stmts.placeholderList(count) + `)`
 }
 
 func importedTransactionInsertSQL(rows int) string {
@@ -193,19 +200,31 @@ INSERT INTO transactions (
 ) VALUES ` + strings.Join(values, ", ")
 }
 
-func importedTransactionArgs(args []any, tx *core.Transaction, sourceRowHash, now string, interner *argInterner) []any {
+func bindImportedTransaction(binder *nativeBinder, tx *core.Transaction, sourceRowHash, now string) {
 	lastChanged := tx.LastChangedAt
 	if lastChanged == "" {
 		lastChanged = now
 	}
-	return append(args,
-		interner.stringArg(tx.ID), interner.stringArg(tx.AccountID), interner.stringArg(tx.Source.Kind),
-		interner.nullStringPtrValue(tx.Source.ImportSourceID), interner.nullStringPtrValue(tx.Source.ImportBatchID), interner.stringArg(sourceRowHash),
-		interner.stringArg(tx.Date), interner.int64Arg(tx.AmountMinorUnits), interner.stringArg(tx.Currency), interner.stringArg(tx.Name), interner.nullStringValue(tx.MerchantName),
-		interner.nullStringPtrValue(tx.CategoryID), interner.nullStringPtrValue(tx.CategoryName), interner.stringArg(tx.CategorySource),
-		interner.nullStringPtrValue(tx.ProviderCategory), interner.nullStringPtrValue(tx.ProviderSubcategory),
-		interner.intArg(boolInt(tx.Pending)), interner.nullStringPtrValue(tx.Note), interner.stringArg(now), interner.stringArg(lastChanged),
-	)
+	binder.text(tx.ID)
+	binder.text(tx.AccountID)
+	binder.text(tx.Source.Kind)
+	binder.optionalStringPtr(tx.Source.ImportSourceID)
+	binder.optionalStringPtr(tx.Source.ImportBatchID)
+	binder.text(sourceRowHash)
+	binder.text(tx.Date)
+	binder.int64(tx.AmountMinorUnits)
+	binder.text(tx.Currency)
+	binder.text(tx.Name)
+	binder.optionalText(tx.MerchantName)
+	binder.optionalStringPtr(tx.CategoryID)
+	binder.optionalStringPtr(tx.CategoryName)
+	binder.text(tx.CategorySource)
+	binder.optionalStringPtr(tx.ProviderCategory)
+	binder.optionalStringPtr(tx.ProviderSubcategory)
+	binder.int64(int64(boolInt(tx.Pending)))
+	binder.optionalStringPtr(tx.Note)
+	binder.text(now)
+	binder.text(lastChanged)
 }
 
 type importDuplicateKey struct {
@@ -214,19 +233,18 @@ type importDuplicateKey struct {
 	amount    int64
 }
 
-func distinctImportDuplicateKeys(txs []core.Transaction, positions []int) []importDuplicateKey {
+func importDuplicatePositions(txs []core.Transaction, positions []int) (map[importDuplicateKey][]int, []importDuplicateKey) {
+	positionsByKey := make(map[importDuplicateKey][]int, len(positions))
 	keys := make([]importDuplicateKey, 0, len(positions))
-	seen := make(map[importDuplicateKey]struct{}, len(positions))
 	for _, position := range positions {
 		tx := txs[position]
 		key := importDuplicateKey{tx.AccountID, tx.Date, tx.AmountMinorUnits}
-		if _, ok := seen[key]; ok {
-			continue
+		if len(positionsByKey[key]) == 0 {
+			keys = append(keys, key)
 		}
-		seen[key] = struct{}{}
-		keys = append(keys, key)
+		positionsByKey[key] = append(positionsByKey[key], position)
 	}
-	return keys
+	return positionsByKey, keys
 }
 
 func importDuplicateLookupSQL(count int) string {
@@ -240,13 +258,7 @@ FROM transactions
 WHERE ` + strings.Join(clauses, " OR ")
 }
 
-func appendInputImportDuplicates(txs []core.Transaction, positions []int, possibleDuplicates [][]string) {
-	positionsByKey := make(map[importDuplicateKey][]int, len(positions))
-	for _, position := range positions {
-		tx := txs[position]
-		key := importDuplicateKey{tx.AccountID, tx.Date, tx.AmountMinorUnits}
-		positionsByKey[key] = append(positionsByKey[key], position)
-	}
+func appendInputImportDuplicates(txs []core.Transaction, positionsByKey map[importDuplicateKey][]int, possibleDuplicates [][]string) {
 	for _, keyPositions := range positionsByKey {
 		if len(keyPositions) < 2 {
 			continue
@@ -268,61 +280,58 @@ func appendInputImportDuplicates(txs []core.Transaction, positions []int, possib
 	}
 }
 
-func lookupImportedPossibleDuplicates(ctx context.Context, s *SQLiteStore, tx *sql.Tx, txs []core.Transaction, positions []int, keys []importDuplicateKey, possibleDuplicates [][]string, interner *argInterner) error {
+func lookupImportedPossibleDuplicates(rawConn *sqlite3.Conn, s *SQLiteStore, txs []core.Transaction, positionsByKey map[importDuplicateKey][]int, keys []importDuplicateKey, possibleDuplicates [][]string) error {
 	if len(keys) == 0 {
 		return nil
-	}
-	positionsByKey := make(map[importDuplicateKey][]int, len(keys))
-	for _, position := range positions {
-		tx := txs[position]
-		key := importDuplicateKey{tx.AccountID, tx.Date, tx.AmountMinorUnits}
-		positionsByKey[key] = append(positionsByKey[key], position)
 	}
 	for start := 0; start < len(keys); start += 250 {
 		end := min(start+250, len(keys))
 		chunk := keys[start:end]
-		args := make([]any, 0, len(chunk)*3)
-		for _, key := range chunk {
-			args = append(args, interner.stringArg(key.accountID), interner.stringArg(key.date), interner.int64Arg(key.amount))
-		}
-		stmt, err := s.txStmt(ctx, tx, "import-duplicates", len(chunk), importDuplicateLookupSQL)
-		if err != nil {
-			return err
-		}
-		rows, err := stmt.QueryContext(ctx, args...)
-		if err != nil {
-			_ = stmt.Close()
-			return err
-		}
-		for rows.Next() {
-			var key importDuplicateKey
-			var id string
-			var importSourceID, importBatchID sql.NullString
-			if err := rows.Scan(&key.accountID, &key.date, &key.amount, &id, &importSourceID, &importBatchID); err != nil {
-				_ = rows.Close()
-				_ = stmt.Close()
+		err := func() error {
+			stmt, err := s.nativeStmt(rawConn, "import-duplicates", len(chunk), importDuplicateLookupSQL)
+			if err != nil {
 				return err
 			}
-			for _, position := range positionsByKey[key] {
-				candidate := txs[position]
-				if id == candidate.ID || len(possibleDuplicates[position]) >= 5 {
-					continue
+			defer func() { _ = stmt.Reset() }()
+			if err := stmt.Reset(); err != nil {
+				return err
+			}
+			binder := nativeBinder{stmt: stmt, param: 1}
+			for _, key := range chunk {
+				binder.text(key.accountID)
+				binder.text(key.date)
+				binder.int64(key.amount)
+			}
+			if binder.err != nil {
+				return binder.err
+			}
+			for stmt.Step() {
+				key := importDuplicateKey{
+					accountID: string(stmt.ColumnRawText(0)),
+					date:      string(stmt.ColumnRawText(1)),
+					amount:    stmt.ColumnInt64(2),
 				}
-				if nullStringDistinct(importSourceID, nullString(candidate.Source.ImportSourceID)) || nullStringDistinct(importBatchID, nullString(candidate.Source.ImportBatchID)) {
-					possibleDuplicates[position] = append(possibleDuplicates[position], id)
+				id := string(stmt.ColumnRawText(3))
+				var importSourceID, importBatchID sql.NullString
+				if stmt.ColumnType(4) != sqlite3.NULL {
+					importSourceID = sql.NullString{String: string(stmt.ColumnRawText(4)), Valid: true}
+				}
+				if stmt.ColumnType(5) != sqlite3.NULL {
+					importBatchID = sql.NullString{String: string(stmt.ColumnRawText(5)), Valid: true}
+				}
+				for _, position := range positionsByKey[key] {
+					candidate := txs[position]
+					if id == candidate.ID || len(possibleDuplicates[position]) >= 5 {
+						continue
+					}
+					if nullStringDistinct(importSourceID, nullString(candidate.Source.ImportSourceID)) || nullStringDistinct(importBatchID, nullString(candidate.Source.ImportBatchID)) {
+						possibleDuplicates[position] = append(possibleDuplicates[position], id)
+					}
 				}
 			}
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			_ = stmt.Close()
-			return err
-		}
-		if err := rows.Close(); err != nil {
-			_ = stmt.Close()
-			return err
-		}
-		if err := stmt.Close(); err != nil {
+			return stmt.Err()
+		}()
+		if err != nil {
 			return err
 		}
 	}

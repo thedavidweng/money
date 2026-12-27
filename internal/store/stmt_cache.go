@@ -20,7 +20,7 @@ type stmtChunkKey struct {
 }
 
 type stmtCache struct {
-	mu           sync.Mutex
+	mu           sync.RWMutex
 	stmts        map[stmtCacheKey]*sql.Stmt
 	sqlTexts     map[stmtCacheKey]string
 	placeholders map[int]string
@@ -60,9 +60,9 @@ func (c *stmtCache) close() error {
 
 func (c *stmtCache) prepareNative(conn *sqlite3.Conn, kind string, rows int, build func(int) string) (*sqlite3.Stmt, error) {
 	key := stmtCacheKey{kind: kind, rows: rows}
-	c.mu.Lock()
+	c.mu.RLock()
 	stmt := c.nativeStmts[key]
-	c.mu.Unlock()
+	c.mu.RUnlock()
 	if stmt != nil {
 		return stmt, nil
 	}
@@ -84,9 +84,9 @@ func (c *stmtCache) prepareNative(conn *sqlite3.Conn, kind string, rows int, bui
 
 func (c *stmtCache) sqlText(kind string, rows int, build func(int) string) string {
 	key := stmtCacheKey{kind: kind, rows: rows}
-	c.mu.Lock()
+	c.mu.RLock()
 	text := c.sqlTexts[key]
-	c.mu.Unlock()
+	c.mu.RUnlock()
 	if text != "" {
 		return text
 	}
@@ -103,10 +103,10 @@ func (c *stmtCache) sqlText(kind string, rows int, build func(int) string) strin
 
 func (c *stmtCache) prepare(ctx context.Context, db *sql.DB, kind string, rows int, build func(int) string) (*sql.Stmt, error) {
 	key := stmtCacheKey{kind: kind, rows: rows}
-	c.mu.Lock()
+	c.mu.RLock()
 	stmt := c.stmts[key]
 	text := c.sqlTexts[key]
-	c.mu.Unlock()
+	c.mu.RUnlock()
 	if stmt != nil {
 		return stmt, nil
 	}
@@ -131,10 +131,10 @@ func (c *stmtCache) prepare(ctx context.Context, db *sql.DB, kind string, rows i
 
 func (c *stmtCache) prepareTx(ctx context.Context, tx *sql.Tx, kind string, rows int, build func(int) string) (*sql.Stmt, error) {
 	key := stmtCacheKey{kind: kind, rows: rows}
-	c.mu.Lock()
+	c.mu.RLock()
 	cached := c.stmts[key]
 	text := c.sqlTexts[key]
-	c.mu.Unlock()
+	c.mu.RUnlock()
 	if text == "" {
 		text = build(rows)
 		c.mu.Lock()
@@ -169,22 +169,33 @@ func (c *stmtCache) placeholderList(count int) string {
 	if count <= 0 {
 		return ""
 	}
-	c.mu.Lock()
+	c.mu.RLock()
 	if text, ok := c.placeholders[count]; ok {
-		c.mu.Unlock()
+		c.mu.RUnlock()
+		return text
+	}
+	c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if text, ok := c.placeholders[count]; ok {
 		return text
 	}
 	text := placeholderCSV(count)
 	c.placeholders[count] = text
-	c.mu.Unlock()
 	return text
 }
 
 func (c *stmtCache) chunkSizeList(count, chunkSize int) []int {
 	key := stmtChunkKey{count: count, size: chunkSize}
-	c.mu.Lock()
+	c.mu.RLock()
 	if sizes, ok := c.chunkSizes[key]; ok {
-		c.mu.Unlock()
+		c.mu.RUnlock()
+		return sizes
+	}
+	c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if sizes, ok := c.chunkSizes[key]; ok {
 		return sizes
 	}
 	sizes := make([]int, 0, (count+chunkSize-1)/chunkSize)
@@ -192,7 +203,6 @@ func (c *stmtCache) chunkSizeList(count, chunkSize int) []int {
 		sizes = append(sizes, min(chunkSize, remaining))
 	}
 	c.chunkSizes[key] = sizes
-	c.mu.Unlock()
 	return sizes
 }
 
