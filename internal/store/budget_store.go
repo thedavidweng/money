@@ -8,117 +8,114 @@ import (
 	"sort"
 	"time"
 
+	"github.com/ncruces/go-sqlite3"
 	"github.com/thedavidweng/money/internal/core"
 )
 
 func (s *SQLiteStore) ListBudgets(ctx context.Context) ([]core.Budget, error) {
-	budgetStmt, err := s.cachedStmt(ctx, "budget-list", 0, func(int) string {
-		return `
+	budgets := make([]core.Budget, 0, 64)
+	err := s.withRawSQLiteConn(ctx, func(rawConn *sqlite3.Conn) error {
+		budgetStmt, err := s.nativeStmt(rawConn, "budget-list", 0, func(int) string {
+			return `
 SELECT id, name, currency, period, start_date, end_date, created_at, updated_at
 FROM budgets`
-	})
-	if err != nil {
-		return nil, err
-	}
-	rows, err := budgetStmt.QueryContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	interned := make(map[string]string, 512)
-	budgets := make([]core.Budget, 0, 64)
-	var id, name, currency, period, startDate, endDate, createdAt, updatedAt sql.RawBytes
-	for rows.Next() {
-		id, name, currency, period, startDate, endDate, createdAt, updatedAt = nil, nil, nil, nil, nil, nil, nil, nil
-		if err := rows.Scan(&id, &name, &currency, &period, &startDate, &endDate, &createdAt, &updatedAt); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		budgets = append(budgets, core.Budget{
-			ID:         internRawString(interned, id),
-			Name:       internRawString(interned, name),
-			Currency:   internRawString(interned, currency),
-			Period:     internRawString(interned, period),
-			StartDate:  internRawString(interned, startDate),
-			EndDate:    internRawString(interned, endDate),
-			CreatedAt:  internRawString(interned, createdAt),
-			UpdatedAt:  internRawString(interned, updatedAt),
-			Categories: []core.BudgetCategory{},
 		})
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if len(budgets) == 0 {
-		return budgets, nil
-	}
-	sort.Sort(budgetsByListOrder(budgets))
+		if err != nil {
+			return err
+		}
+		defer func() { _ = budgetStmt.Reset() }()
+		if err := budgetStmt.Reset(); err != nil {
+			return err
+		}
 
-	budgetIndex := make(map[string]int, len(budgets))
-	for i := range budgets {
-		budgetIndex[budgets[i].ID] = i
-	}
-	categoryStmt, err := s.cachedStmt(ctx, "budget-categories", 0, func(int) string {
-		return `
+		interned := make(map[string]string, 512)
+		for budgetStmt.Step() {
+			budgets = append(budgets, core.Budget{
+				ID:         nativeText(budgetStmt, 0, interned),
+				Name:       nativeText(budgetStmt, 1, interned),
+				Currency:   nativeText(budgetStmt, 2, interned),
+				Period:     nativeText(budgetStmt, 3, interned),
+				StartDate:  nativeText(budgetStmt, 4, interned),
+				EndDate:    nativeText(budgetStmt, 5, interned),
+				CreatedAt:  nativeText(budgetStmt, 6, interned),
+				UpdatedAt:  nativeText(budgetStmt, 7, interned),
+				Categories: []core.BudgetCategory{},
+			})
+		}
+		if err := budgetStmt.Err(); err != nil {
+			return err
+		}
+		if err := budgetStmt.Reset(); err != nil {
+			return err
+		}
+		if len(budgets) == 0 {
+			return nil
+		}
+		sort.Sort(budgetsByListOrder(budgets))
+
+		budgetIndex := make(map[string]int, len(budgets))
+		for i := range budgets {
+			budgetIndex[budgets[i].ID] = i
+		}
+		categoryStmt, err := s.nativeStmt(rawConn, "budget-categories", 0, func(int) string {
+			return `
 SELECT id, budget_id, category_id, name, limit_minor_units, currency, created_at, updated_at
 FROM budget_categories`
+		})
+		if err != nil {
+			return err
+		}
+		defer func() { _ = categoryStmt.Reset() }()
+		if err := categoryStmt.Reset(); err != nil {
+			return err
+		}
+
+		formattedLimits := make(map[formattedLimitKey]string)
+		for categoryStmt.Step() {
+			budgetID := nativeText(categoryStmt, 1, interned)
+			idx, ok := budgetIndex[budgetID]
+			if !ok {
+				continue
+			}
+			currencyString := nativeText(categoryStmt, 5, interned)
+			limitMinorUnits := categoryStmt.ColumnInt64(4)
+			limitKey := formattedLimitKey{amount: limitMinorUnits, currency: currencyString}
+			limit, ok := formattedLimits[limitKey]
+			if !ok {
+				limit = core.FormatMinorUnits(limitMinorUnits, currencyString)
+				formattedLimits[limitKey] = limit
+			}
+			bc := core.BudgetCategory{
+				ID:              nativeText(categoryStmt, 0, interned),
+				BudgetID:        budgetID,
+				Name:            nativeText(categoryStmt, 3, interned),
+				LimitMinorUnits: limitMinorUnits,
+				Limit:           limit,
+				Currency:        currencyString,
+				CreatedAt:       nativeText(categoryStmt, 6, interned),
+				UpdatedAt:       nativeText(categoryStmt, 7, interned),
+			}
+			if categoryStmt.ColumnType(2) != sqlite3.NULL {
+				categoryIDString := nativeText(categoryStmt, 2, interned)
+				if categoryIDString != "" {
+					bc.CategoryID = &categoryIDString
+				}
+			}
+			if budgets[idx].Categories == nil || cap(budgets[idx].Categories) == 0 {
+				budgets[idx].Categories = make([]core.BudgetCategory, 0, 4)
+			}
+			budgets[idx].Categories = append(budgets[idx].Categories, bc)
+		}
+		if err := categoryStmt.Err(); err != nil {
+			return err
+		}
+		for i := range budgets {
+			sort.Sort(budgetCategoriesByName(budgets[i].Categories))
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
-	}
-	categoryRows, err := categoryStmt.QueryContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = categoryRows.Close() }()
-	var budgetIDRaw, categoryID sql.RawBytes
-	var limitMinorUnits int64
-	formattedLimits := make(map[formattedLimitKey]string)
-	for categoryRows.Next() {
-		id, name, currency, period, startDate, endDate, createdAt, updatedAt = nil, nil, nil, nil, nil, nil, nil, nil
-		budgetIDRaw, categoryID = nil, nil
-		if err := categoryRows.Scan(&id, &budgetIDRaw, &categoryID, &name, &limitMinorUnits, &currency, &createdAt, &updatedAt); err != nil {
-			return nil, err
-		}
-		budgetID := internRawString(interned, budgetIDRaw)
-		idx, ok := budgetIndex[budgetID]
-		if !ok {
-			continue
-		}
-		currencyString := internRawString(interned, currency)
-		limitKey := formattedLimitKey{amount: limitMinorUnits, currency: currencyString}
-		limit, ok := formattedLimits[limitKey]
-		if !ok {
-			limit = core.FormatMinorUnits(limitMinorUnits, currencyString)
-			formattedLimits[limitKey] = limit
-		}
-		bc := core.BudgetCategory{
-			ID:              internRawString(interned, id),
-			BudgetID:        budgetID,
-			Name:            internRawString(interned, name),
-			LimitMinorUnits: limitMinorUnits,
-			Limit:           limit,
-			Currency:        currencyString,
-			CreatedAt:       internRawString(interned, createdAt),
-			UpdatedAt:       internRawString(interned, updatedAt),
-		}
-		if len(categoryID) != 0 {
-			categoryIDString := internRawString(interned, categoryID)
-			bc.CategoryID = &categoryIDString
-		}
-		if budgets[idx].Categories == nil || cap(budgets[idx].Categories) == 0 {
-			budgets[idx].Categories = make([]core.BudgetCategory, 0, 4)
-		}
-		budgets[idx].Categories = append(budgets[idx].Categories, bc)
-	}
-	if err := categoryRows.Err(); err != nil {
-		return nil, err
-	}
-	for i := range budgets {
-		sort.Sort(budgetCategoriesByName(budgets[i].Categories))
 	}
 	return budgets, nil
 }
@@ -159,7 +156,7 @@ type formattedLimitKey struct {
 	currency string
 }
 
-func internRawString(interned map[string]string, value sql.RawBytes) string {
+func internRawString(interned map[string]string, value []byte) string {
 	if internedValue, ok := interned[string(value)]; ok {
 		return internedValue
 	}

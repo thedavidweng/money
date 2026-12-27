@@ -572,3 +572,124 @@ func TestListTransactionsExcludesRemovedByDefault(t *testing.T) {
 		t.Fatalf("count = %d, want 4 (demo has 5 txs, 1 removed)", len(txs))
 	}
 }
+
+func TestListTransactionsPreservesNullableSourceFields(t *testing.T) {
+	ctx := context.Background()
+	db, err := OpenDemo(ctx)
+	if err != nil {
+		t.Fatalf("open demo: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	txs, err := db.ListTransactions(ctx, &TransactionListQuery{RemovedMode: RemovedInclude, Limit: 100})
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	byID := make(map[string]int, len(txs))
+	for i := range txs {
+		byID[txs[i].ID] = i
+	}
+	coffee := txs[byID["tx_demo_coffee"]]
+	if coffee.AuthorizedDate == nil || *coffee.AuthorizedDate != "2026-05-10" {
+		t.Fatalf("authorized date = %v, want 2026-05-10", coffee.AuthorizedDate)
+	}
+	if coffee.CategoryID != nil {
+		t.Fatalf("category id = %v, want nil", *coffee.CategoryID)
+	}
+	if coffee.CategoryName == nil || *coffee.CategoryName != "Restaurants" {
+		t.Fatalf("category name = %v, want Restaurants", coffee.CategoryName)
+	}
+	if coffee.ProviderCategory == nil || *coffee.ProviderCategory != "Food and Drink" {
+		t.Fatalf("provider category = %v, want Food and Drink", coffee.ProviderCategory)
+	}
+	if coffee.Source.Provider == nil || *coffee.Source.Provider != "plaid" {
+		t.Fatalf("provider = %v, want plaid", coffee.Source.Provider)
+	}
+	if coffee.Source.ProviderItemID == nil || *coffee.Source.ProviderItemID != "pi_demo_plaid" {
+		t.Fatalf("provider item = %v, want pi_demo_plaid", coffee.Source.ProviderItemID)
+	}
+	if coffee.Source.ProviderExternalItemID == nil || *coffee.Source.ProviderExternalItemID != "item_demo_plaid" {
+		t.Fatalf("external item = %v, want item_demo_plaid", coffee.Source.ProviderExternalItemID)
+	}
+	if coffee.Source.InstitutionID == nil || *coffee.Source.InstitutionID != "inst_demo_chase" {
+		t.Fatalf("institution = %v, want inst_demo_chase", coffee.Source.InstitutionID)
+	}
+	if coffee.Source.ProviderAccountID == nil || *coffee.Source.ProviderAccountID != "plaid_checking_1" {
+		t.Fatalf("provider account = %v, want plaid_checking_1", coffee.Source.ProviderAccountID)
+	}
+	if coffee.Source.ProviderTransactionID == nil || *coffee.Source.ProviderTransactionID != "plaid_tx_coffee" {
+		t.Fatalf("provider transaction = %v, want plaid_tx_coffee", coffee.Source.ProviderTransactionID)
+	}
+	if coffee.Source.ImportSourceID != nil || coffee.Source.ImportBatchID != nil {
+		t.Fatalf("import source fields = %v/%v, want nil", coffee.Source.ImportSourceID, coffee.Source.ImportBatchID)
+	}
+	if len(coffee.Tags) != 2 || coffee.Tags[0].Name != "review" || coffee.Tags[1].Name != "travel" {
+		t.Fatalf("tags = %v, want review then travel", coffee.Tags)
+	}
+	if len(coffee.TagIDs) != 2 || coffee.TagIDs[0] != "tag_demo_review" || coffee.TagIDs[1] != "tag_demo_travel" {
+		t.Fatalf("tag ids = %v", coffee.TagIDs)
+	}
+
+	cash := txs[byID["tx_demo_cash_adjustment"]]
+	if cash.CategoryName != nil || cash.ProviderCategory != nil || cash.Note == nil || *cash.Note != "Manual balance correction." {
+		t.Fatalf("cash nullable fields not preserved: %#v", cash)
+	}
+	if cash.Source.Provider != nil || cash.Source.ProviderItemID != nil || cash.Source.ProviderAccountID != nil {
+		t.Fatalf("cash provider fields = %#v, want nil", cash.Source)
+	}
+	if len(cash.Tags) != 0 || len(cash.TagIDs) != 0 || cash.Tags == nil || cash.TagIDs == nil {
+		t.Fatalf("cash tags = %#v/%#v, want non-nil empty slices", cash.Tags, cash.TagIDs)
+	}
+	if cash.AccountName != "Wallet" {
+		t.Fatalf("cash account name = %q, want Wallet", cash.AccountName)
+	}
+}
+
+func TestListTransactionsHydratesTagsAcrossChunks(t *testing.T) {
+	ctx := context.Background()
+	db, err := OpenDemo(ctx)
+	if err != nil {
+		t.Fatalf("open demo: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	const batchID = "batch_tags_chunk"
+	txs, hashes := batchImportFixture(batchID, 251)
+	inserted, _, err := db.UpsertImportedTransactions(ctx, txs, hashes)
+	if err != nil {
+		t.Fatalf("upsert imported transactions: %v", err)
+	}
+	for i, ok := range inserted {
+		if !ok {
+			t.Fatalf("transaction %d was not inserted", i)
+		}
+	}
+	if _, err := db.db.ExecContext(ctx, `
+INSERT INTO transaction_tags (transaction_id, tag_id, created_at)
+SELECT id, 'tag_demo_review', '2026-06-01T00:00:00Z'
+FROM transactions
+WHERE import_batch_id = ?`, batchID); err != nil {
+		t.Fatalf("tag imported transactions: %v", err)
+	}
+
+	listed, err := db.ListTransactions(ctx, &TransactionListQuery{RemovedMode: RemovedInclude, Limit: 300})
+	if err != nil {
+		t.Fatalf("list transactions: %v", err)
+	}
+	tagged := 0
+	for _, tx := range listed {
+		if tx.Source.ImportBatchID == nil || *tx.Source.ImportBatchID != batchID {
+			continue
+		}
+		tagged++
+		if len(tx.Tags) != 1 || tx.Tags[0].ID != "tag_demo_review" {
+			t.Fatalf("tags for %s = %#v, want review tag", tx.ID, tx.Tags)
+		}
+		if len(tx.TagIDs) != 1 || tx.TagIDs[0] != "tag_demo_review" {
+			t.Fatalf("tag ids for %s = %#v, want review tag", tx.ID, tx.TagIDs)
+		}
+	}
+	if tagged != 251 {
+		t.Fatalf("tagged imported transactions = %d, want 251", tagged)
+	}
+}
