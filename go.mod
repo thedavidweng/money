@@ -5,7 +5,7 @@ go 1.27.3
 require (
 	charm.land/huh/v2 v2.0.3
 	github.com/google/uuid v1.6.0
-	github.com/mattn/go-runewidth v0.0.31
+	github.com/mattn/go-runewidth v0.0.34
 	github.com/ncruces/go-sqlite3 v0.39.0
 	github.com/plaid/plaid-go/v49 v49.0.0
 	github.com/spf13/cobra v1.10.2
