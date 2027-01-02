@@ -23,6 +23,7 @@ func newLinkCommand(ctx context.Context, state *runtimeState, stdout io.Writer) 
 	cmd := &cobra.Command{
 		Use:     "link <institution-query>",
 		Short:   "Link an institution through a Provider",
+		Long:    "Link an institution through Plaid. When Transactions is enabled during Link, Money requests up to 730 days of initial history, subject to institution availability.",
 		Example: "  money link \"Chase\"\n  money link \"Wells Fargo\" --provider plaid\n  money link \"Amex\" --no-open",
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {

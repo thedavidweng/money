@@ -2,6 +2,7 @@ package providers
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	plaid "github.com/plaid/plaid-go/v49/legacy"
@@ -69,6 +70,13 @@ func BuildPlaidLinkTokenCreateRequest(cfg *PlaidLinkTokenRequestConfig) (plaid.L
 	}
 	if len(optionalProducts) > 0 {
 		request.SetOptionalProducts(optionalProducts)
+	}
+	if slices.Contains(products, plaid.PRODUCTS_TRANSACTIONS) ||
+		slices.Contains(requiredIfSupportedProducts, plaid.PRODUCTS_TRANSACTIONS) ||
+		slices.Contains(optionalProducts, plaid.PRODUCTS_TRANSACTIONS) {
+		transactions := plaid.NewLinkTokenTransactions()
+		transactions.SetDaysRequested(730)
+		request.SetTransactions(*transactions)
 	}
 	if cfg.RedirectURI != "" {
 		request.SetRedirectUri(cfg.RedirectURI)
