@@ -42,6 +42,8 @@ money providers configure plaid --client-id CLIENT_ID --secret SECRET --environm
 
 Link a financial institution via Plaid Link (browser flow).
 
+When Transactions is enabled during Link, Money requests 730 days of initial history. The institution may provide less, and older activity may arrive after the first sync. Plaid sets this window when Transactions is first initialized.
+
 | Command | Usage | Description |
 |---------|-------|-------------|
 | `link` | `money link "Chase"` | Open Plaid Link for an institution query |
